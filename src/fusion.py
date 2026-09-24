@@ -1,23 +1,3 @@
-"""
-Product of Gaussians Fusion for MS-HVED
-
-This module implements the key innovation of U-HVED: fusing variational
-distributions from multiple orientations via the product of Gaussians.
-
-The idea is that each orientation provides its own estimate of the latent
-representation as a Gaussian distribution (mu, sigma). By taking the
-product of these distributions, we get a fused distribution that combines
-information from all available orientations.
-
-Key property: The product of Gaussians is also a Gaussian, and its
-parameters can be computed in closed form:
-    T_fused = sum(T_i)  where T_i = 1/var_i (precision)
-    mu_fused = sum(mu_i * T_i) / T_fused
-
-This allows the network to handle missing orientations gracefully - we simply
-exclude missing orientations from the sum.
-"""
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F

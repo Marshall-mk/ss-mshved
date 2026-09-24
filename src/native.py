@@ -66,9 +66,6 @@ def _isotropic_target(reference: "nib.Nifti1Image", output_shape, spacing: float
     centre = nib.affines.apply_affine(
         ref_affine, (np.asarray(reference.shape[:3], dtype=np.float64) - 1.0) / 2.0)
     if jitter_mm > 0:
-        # torch's RNG, not numpy's: DataLoader reseeds torch per worker but leaves
-        # numpy's state inherited from the fork, so every worker would otherwise
-        # draw the same offset and the jitter would be per-batch, not per-sample.
         draw = (torch.rand(3, dtype=torch.float64) * 2.0 - 1.0).numpy() * jitter_mm
         centre = centre + draw
     shape = np.asarray(output_shape, dtype=np.float64)

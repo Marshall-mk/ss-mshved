@@ -1,5 +1,3 @@
-# MS-HVED for Super-Resolution
-
 from .mshved import MSHVED, create_mshved
 from .encoder import Encoder
 from .decoder import Decoder

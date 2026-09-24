@@ -1,16 +1,3 @@
-"""
-Loss Functions for MS-HVED Super-Resolution
-
-The training objective combines:
-1. Reconstruction loss: How well the network reconstructs the target
-2. KL divergence: Regularization for the variational latent space
-3. Perceptual loss: High-level feature matching for better visual quality
-4. SSIM loss: Structural similarity for better perceptual quality
-5. Orientation reconstruction loss: For accurate orientation estimation
-6. Output consistency loss: Ensures consistent SR outputs across different degradations
-7. Latent consistency loss: Ensures consistent latent representations across degradations
-"""
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F

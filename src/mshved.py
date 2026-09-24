@@ -1,14 +1,3 @@
-"""
-MS-HVED with Regression-Optimized Architecture
-
-Changes from original SegResNet-style:
-- RegressionResBlock: LeakyReLU(0.2), residual scaling
-- Kaiming weight initialization with small variational projection init (used when global_residual=True)
-- Spectral regularization in the encoder module
-- Optional Global residual learning (network predicts residual, not full output)
-- Hardtanh 'clamp' activation (gradient=1 in [0,1])
-"""
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -41,6 +30,7 @@ class MSHVED(nn.Module):
     - fov_attenuation: Precision suppression depth for out-of-FOV voxels (0=none, 1=full, default 1.0)
     - fov_transition_width: Gaussian sigma in voxels for FOV boundary smoothing (default 3.0)
     - use_kaiming_init: If True, apply all explicit init: Kaiming on Conv3d/ConvTranspose3d, small init + negative logvar bias on variational projections, and zero-init on final_conv. If False, fall back to PyTorch defaults everywhere (no custom init). Ignored unless global_residual=True: the explicit init scheme is designed to pair with residual learning, so global_residual=False disables it regardless of this flag (default False).
+    - use_fov_masks: If True, use FOV masks in fusion; if False, ignore them (default True)
     """
 
     def __init__(
@@ -84,6 +74,7 @@ class MSHVED(nn.Module):
             smooth_fov: Smooth FOV mask boundaries with Gaussian kernel (default True)
             fov_attenuation: Precision suppression depth for out-of-FOV voxels (0=none, 1=full)
             fov_transition_width: Gaussian sigma in voxels for FOV boundary smoothing
+            use_fov_masks: If True, use FOV masks in fusion; if False, ignore them (default True)
             use_kaiming_init: If True, apply all explicit init: Kaiming on
                 Conv3d/ConvTranspose3d, small init + negative logvar bias on variational
                 projections, and zero-init on final_conv. If False, fall back to PyTorch
@@ -98,9 +89,6 @@ class MSHVED(nn.Module):
         self.reconstruct_orientations = reconstruct_orientations
         self.global_residual = global_residual
         self.use_kaiming_init = use_kaiming_init
-        # Model-level so it travels in the checkpoint's model_config: a model trained
-        # without FOV masks is then run without them at inference automatically,
-        # rather than relying on every call site to remember.
         self.use_fov_masks = use_fov_masks
 
         # When using global residual, the network should output raw residuals

@@ -1,26 +1,3 @@
-"""MS-HVED memory-efficient sliding-window inference.
-
-Drop-in alternative to test.py that runs the *entire* encode -> fuse -> decode
-pipeline under a sliding window instead of on the whole volume at once.
-
-Usage mirrors test.py:
-  python infer.py --input_stacks ax.nii.gz cor.nii.gz sag.nii.gz \\
-      --fov_masks ax_fov.nii.gz cor_fov.nii.gz sag_fov.nii.gz \\
-      --output sr.nii.gz --model checkpoint.pth \\
-      --roi_size 96 96 96 --overlap 0.5 --amp
-
-  python infer.py --input_stacks_root /subjects --output_root /out \\
-      --model checkpoint.pth --roi_size 128 128 128
-
-Notes / limitations vs test.py:
-  - Designed for the deterministic SR output (posterior mean). --num_samples > 1
-    is supported but each window samples latent noise independently, which can
-    produce visible seams between tiles; prefer the full-volume test.py for
-    stochastic ensembles unless memory forbids it.
-  - --save_reconstructions (orientation reconstructions) is intentionally not
-    produced here to keep per-window memory minimal.
-"""
-
 import os
 import argparse
 from pathlib import Path
@@ -43,7 +20,7 @@ except Exception:  # pragma: no cover
     psutil = None
     _PROC = None
 
-# Reuse all the (well-tested) IO / preprocessing helpers from test.py.
+# Reuse all from test.py.
 from test import (
     cuda_cleanup,
     get_resolution_from_affine,

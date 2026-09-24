@@ -1,29 +1,3 @@
-"""MS-HVED Inference with FOV mask support.
-
-Accepts pre-computed FOV masks (from prepare4test.py) and passes them to the model's fusion mechanism.
-FOV masks tell the Product of Gaussians fusion which voxels are missing
-in each orientation stack, so it can zero out their precision contribution.
-
-Usage:
-  # Single case with FOV masks
-  python test.py --input_stacks ax.nii.gz cor.nii.gz sag.nii.gz \\
-      --fov_masks ax_fov_mask.nii.gz cor_fov_mask.nii.gz sag_fov_mask.nii.gz \\
-      --output sr_output.nii.gz --model checkpoint.pth
-
-  # Single case without FOV masks
-  python test.py --input_stacks ax.nii.gz cor.nii.gz sag.nii.gz \\
-      --output sr_output.nii.gz --model checkpoint.pth
-
-  # Folder mode (auto-discovers *_fov_mask.nii.gz next to each stack)
-  python test.py --input_stacks_root /subjects --output_root /out \\
-      --model checkpoint.pth
-
-  # Generate 5 stochastic samples from the latent space
-  python test.py --input_stacks ax.nii.gz cor.nii.gz sag.nii.gz \\
-      --output sr_output.nii.gz --model checkpoint.pth --num_samples 5
-  # Saves: sr_output_sample1.nii.gz ... sr_output_sample5.nii.gz
-"""
-
 import os
 import argparse
 import torch
@@ -273,10 +247,6 @@ def load_orthogonal_stacks_from_files(stack_paths, target_res=[1.0, 1.0, 1.0]):
     if reference_shape is None:
         raise ValueError("No valid stacks provided - at least one stack is required!")
 
-    # 0.5/99.5 percentiles over all loaded stacks, matching HRLRDataGenerator (which
-    # takes them from the HR volume) and native.SubjectDataset (in-FOV voxels). Raw
-    # min-max was matching neither: a single bright outlier compressed the whole
-    # volume, so the model saw inputs far darker and flatter than it ever trained on.
     present = [v for v in lr_stacks_tensors if v is not None]
     pooled = torch.cat([v.flatten() for v in present])
     low, high = torch.quantile(

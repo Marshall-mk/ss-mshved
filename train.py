@@ -1,12 +1,3 @@
-"""
-Training script for MS-HVED Super-Resolution with Orthogonal Stacks
-
-This script trains the MS-HVED model using three orthogonal low-resolution stacks
-generated from high-resolution volumes. Each stack has high resolution in one
-orientation (axial, coronal, sagittal).
-
-"""
-
 import os
 import argparse
 import csv
@@ -228,6 +219,7 @@ def train_mshved_model(
         fov_attenuation: Strength of FOV attenuation (higher = stronger attenuation)
         fov_transition_width: Width of transition zone for smooth FOV attenuation in mm
         use_kaiming_init: Whether to use Kaiming initialization for model weights
+        use_fov_masks: Whether to use FOV masks in the model (if False, model will ignore FOV masks)
 
         Loss configuration:
         recon_loss_type: Type of reconstruction loss ('l1', 'l2', or 'charbonnier')
@@ -412,6 +404,7 @@ def train_mshved_model(
         print(f"  - Init filters: {init_filters}")
         print(f"  - Blocks down: {blocks_down}")
         print(f"  - Blocks up: {blocks_up}")
+        print(f"  - Use FOV masks: {use_fov_masks}")
 
     # Other parameters for architectures
     other_params = {

@@ -54,8 +54,6 @@ def _sample_panel(inputs, mask, sr):
     image = torch.cat([_panel(reference), _panel(sr[0, 0])], dim=0)
     lo, hi = float(image.min()), float(image.max())
     image = (image - lo) / max(hi - lo, 1e-6)
-    # uint8, not float: wandb casts a float array to uint8 without rescaling, so a
-    # [0, 1] panel arrives as pixel values 0 and 1 out of 255 -- a black image.
     return (image * 255).round().clamp(0, 255).to(torch.uint8).numpy()
 
 

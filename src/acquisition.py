@@ -1,10 +1,5 @@
 """Small differentiable MRI acquisition wrapper used by SSL training.
 
-The quadrature rule is adapted from hydra-inr/src/psf.py.  MSHVED keeps the
-wrapper local so the training code does not depend on Hydra's dataset/model.
-
-Two things here are worth reading before changing them.
-
 **The rule is a quadrature rule, not a sampling of the profile.** Gauss-Hermite for
 the gaussian profile, Gauss-Legendre for boxcar. Both reproduce the profile's moments
 exactly for the node count used, which a normalised point sampling of the profile does

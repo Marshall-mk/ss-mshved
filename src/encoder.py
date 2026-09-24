@@ -1,12 +1,3 @@
-"""
-Encoder for MS-HVED
-
-Uses RegressionResBlock for regression/SR tasks.
-- LeakyReLU(0.2) instead of ReLU (avoids dead neurons)
-- Residual scaling for training stability
-- Spectral regularization for kl wieght norm and kl stability
-"""
-
 import torch
 import torch.nn as nn
 from typing import List, Dict, Tuple, Optional

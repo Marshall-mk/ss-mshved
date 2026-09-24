@@ -1,14 +1,3 @@
-"""
-Shared building blocks for MS-HVED encoder and decoder.
-
-RegressionResBlock: Residual block optimized for regression/SR tasks.
-Following EDSR/SRResNet/ESRGAN design principles:
-- LeakyReLU(0.2) instead of ReLU (avoids dead neurons)
-- Residual scaling (stabilizes deep networks)
-And NVAE:
-- Spectral regularization for unbounded KL divergences
-"""
-
 import torch
 import torch.nn as nn
 from torch.nn.utils.parametrizations import spectral_norm

@@ -1,11 +1,3 @@
-"""
-Decoder for MS-HVED
-
-Uses RegressionResBlock for regression/SR tasks.
-- Hardtanh 'clamp' activation option (gradient=1 in [0,1], unlike sigmoid max 0.25)
-- LeakyReLU(0.2) instead of ReLU
-"""
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
