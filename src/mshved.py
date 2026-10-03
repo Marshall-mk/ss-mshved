@@ -239,7 +239,6 @@ class MSHVED(nn.Module):
         deterministic: bool = False
     ) -> Tuple[List[torch.Tensor], List[Tuple[torch.Tensor, torch.Tensor]]]:
         """Fuse via Product of Gaussians and sample."""
-        # Gated here, not in forward(): test.py drives encode/fuse/decode directly.
         if not self.use_fov_masks:
             fov_masks = None
         return self.fusion(encoder_outputs, orientation_mask, fov_masks, deterministic)

@@ -1,22 +1,14 @@
-"""Small differentiable MRI acquisition wrapper used by SSL training.
+"""Differentiable MRI acquisition model used by SSL training.
 
-**The rule is a quadrature rule, not a sampling of the profile.** Gauss-Hermite for
-the gaussian profile, Gauss-Legendre for boxcar. Both reproduce the profile's moments
-exactly for the node count used, which a normalised point sampling of the profile does
-not: nodes on ``linspace(-2, 2)`` weighted by ``exp(-x^2/2)`` recover only 85% of
-sigma^2 at three nodes, and converge to a truncated integral rather than to the right
-answer as the count grows; equally-weighted nodes at +-fwhm/2 give twice the correct
-boxcar variance. Getting this wrong mis-states the slice thickness the model is asked
-to invert, which is the one quantity the PSF exists to represent.
+The slice profile is integrated with a quadrature rule (Gauss-Hermite for the gaussian
+profile, Gauss-Legendre for boxcar), which reproduces the profile's moments exactly
+for the node count used.
 
-**The target grid's own PSF is subtracted by default.** ``pred_hr`` is a discretised
-volume, so it already carries the PSF of its own grid; blurring it by the full acquired
-profile counts that twice. Cardoso et al. (2015) give the residual as
-``Sigma_delta = max(Sigma_acq - Sigma_target, 0)``, and because the target grid is
-isotropic (``native.py`` builds it that way) ``Sigma_target`` is a multiple of the
-identity, so the subtraction is exact per axis in the stack's own frame regardless of
-its rotation. Set ``subtract_target_psf`` false in the metadata to recover the previous
-behaviour.
+By default the target grid's own PSF is subtracted (Cardoso et al., 2015):
+``Sigma_delta = max(Sigma_acq - Sigma_target, 0)``, exact per axis because the target
+grid is isotropic. Set ``subtract_target_psf`` false in the metadata to disable it.
+
+The quadrature rule is adapted from hydra-inr/src/psf.py.
 """
 
 import math
@@ -64,8 +56,7 @@ def _target_fwhm(metadata: Dict) -> float:
 def _quadrature(metadata: Dict, device, dtype):
     spacing = torch.as_tensor(metadata["acquisition_spacing"], device=device, dtype=dtype)
     if "axes" not in metadata:
-        # Silently assuming world axes mis-orients the PSF of any oblique stack, so
-        # require the caller to pass the stack's voxel-axis directions explicitly.
+        # The stack's voxel-axis directions are required to orient the PSF.
         raise KeyError("metadata['axes'] is required: the unit world directions of the "
                        "stack's three voxel axes, as columns")
     axes = torch.as_tensor(metadata["axes"], device=device, dtype=dtype)
@@ -105,22 +96,20 @@ def simulate_acquisition(pred_hr: torch.Tensor, metadata: Dict, orientation: int
                          return_valid: bool = False):
     """Project an HR prediction through one stack's differentiable PSF.
 
-    By default the result is on the same grid as ``pred_hr`` (the registered common
-    grid), which is what the earlier interface returned.
+    By default the result is on the same grid as ``pred_hr``. Passing ``out_affine`` /
+    ``out_shape`` projects into that geometry instead, e.g. the stack's native affine and
+    shape, to compare against the acquired samples. With ``return_valid`` the second
+    return value marks output voxels whose centre falls inside ``pred_hr``.
 
-    Passing ``out_affine`` / ``out_shape`` instead projects into that geometry -- pass
-    the stack's *native* affine and shape to compare against the acquired samples
-    rather than against an interpolation of them. That is the meaningful comparison:
-    resampling the measurement onto the common grid first adds interpolation structure
-    at the slice pitch which no reconstruction can reproduce, so the loss would be
-    partly a fit to the interpolator.
-
-    With ``return_valid`` the second return value marks output voxels whose centre
-    falls inside ``pred_hr``; outside it ``grid_sample`` extends the border and the
-    values are meaningless. Native stacks routinely extend beyond the reconstructed
-    volume, so the loss must be restricted to that mask.
+    Always computed and returned in float32 with autocast disabled.
     """
-    del orientation
+    with torch.autocast(device_type=pred_hr.device.type, enabled=False):
+        return _simulate_acquisition(pred_hr.float(), metadata, out_affine, out_shape,
+                                     return_valid)
+
+
+def _simulate_acquisition(pred_hr, metadata, out_affine, out_shape, return_valid):
+    """Float32 implementation of ``simulate_acquisition``."""
     if pred_hr.dim() != 5:
         raise ValueError("pred_hr must have shape (B, C, D, H, W)")
     device, dtype = pred_hr.device, pred_hr.dtype

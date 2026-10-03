@@ -1,8 +1,10 @@
 """Simple native-stack training loop for the three MSHVED training modes."""
 
 import contextlib
+import math
 import json
 import os
+import sys
 from datetime import datetime
 
 import torch
@@ -57,15 +59,25 @@ def _sample_panel(inputs, mask, sr):
     return (image * 255).round().clamp(0, 255).to(torch.uint8).numpy()
 
 
-def _ssl_rampup(mode, step, steps_per_epoch, rampup_epochs):
-    """Sigmoid-shaped ramp on the unsupervised term, exp(-5 (1 - t)^2).
+def _git_state():
+    """Commit hash and whether the working tree had uncommitted changes."""
+    import subprocess
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True,
+                                text=True, timeout=10).stdout.strip() or None
+        dirty = bool(subprocess.run(["git", "status", "--porcelain"], cwd=root,
+                                    capture_output=True, text=True, timeout=10).stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return {"git_commit": None, "git_dirty": None}
+    return {"git_commit": commit, "git_dirty": dirty}
 
-    The schedule of Laine & Aila (Temporal Ensembling, ICLR 2017) and Tarvainen &
-    Valpola (Mean Teacher, NeurIPS 2017). Early on the reconstruction is poor, so
-    self-referential terms -- EI above all, whose target is the model's own output --
-    would reinforce noise; ramping them in lets the supervised signal establish a
-    sensible solution first. Only meaningful alongside a supervised term: in pure
-    self-supervised mode there is nothing to lean on, so it is not applied there.
+
+def _ssl_rampup(mode, step, steps_per_epoch, rampup_epochs):
+    """Ramp-up weight for the unsupervised term, exp(-5 (1 - t)^2).
+
+    Schedule from Laine & Aila (Temporal Ensembling, ICLR 2017) and Tarvainen & Valpola
+    (Mean Teacher, NeurIPS 2017). Applied only in semi-supervised mode.
     """
     if mode != "semi_supervised" or rampup_epochs <= 0:
         return 1.0
@@ -145,8 +157,7 @@ def evaluate_subject_model(model, loader, device, acquisition_loss, mode,
                         outputs["sr_output"][usable], batch["target"][usable]))
 
             if len(panels) < log_images:
-                # A plain all-available-orientations forward, which is what inference
-                # does -- not one of the held-out SSL passes.
+                # Full-orientation forward, as at inference.
                 outputs = model(batch["orientations"], orientation_mask=available,
                                 fov_masks=batch["fov_masks"])
                 panels.append((batch["case"][0],
@@ -154,12 +165,7 @@ def evaluate_subject_model(model, loader, device, acquisition_loss, mode,
                                              outputs["sr_output"])))
 
             if not bool(labelled.all()):
-                # Same loss weights as training, so the number tracks the objective
-                # being optimised -- but always every held-out combination, never the
-                # training-time random pick. A random hold-out measures a different
-                # quantity each epoch, which makes the curve bounce for reasons that
-                # have nothing to do with the model and leaves nothing to select on.
-                # Val is small, so evaluating all three combinations is cheap.
+                # Same loss weights as training, evaluated over every held-out combination.
                 parts = ssl_step(model, batch, acquisition_loss, lambda_2to1=lambda_2to1,
                                  lambda_1to1=lambda_1to1, lambda_dc=lambda_dc,
                                  all_combinations=True,
@@ -183,8 +189,11 @@ def train_subject_model(
     reconstruct_orientations=False, save_interval=10,
     mixed_precision="no", max_grad_norm=1.0, warmup_ratio=0.05,
     use_wandb=False, wandb_project="mshved", wandb_entity=None, wandb_run_name=None,
-    log_images=0, image_interval=10,
+    log_images=0, image_interval=10, cli_args=None,
     use_fov_masks=True, fov_attenuation=1.0, smooth_fov=True, fov_transition_width=3.0,
+    recon_weight=1.0, use_ssim=False, ssim_weight=0.0, use_perceptual=False,
+    perceptual_weight=0.0, perceptual_network="alex", is_fake_3d=False,
+    orientation_weight=0.0, balanced_orientation_combos=False,
     ssl_rampup_epochs=0,
     labelled_image_paths=None, labelled_val_image_paths=None,
     generator_kwargs=None, use_cache=False,
@@ -202,24 +211,31 @@ def train_subject_model(
     if synthetic_labelled:
         generator = HRLRDataGenerator(output_shape=list(output_shape),
                                       **(generator_kwargs or {}))
+        # Resample HR onto atlas_res, which the generator assumes.
+        target_spacing = (generator_kwargs or {}).get("atlas_res", [1.0, 1.0, 1.0])
         labelled = create_dataset(image_paths=labelled_image_paths, generator=generator,
                                   target_shape=list(output_shape), use_cache=use_cache,
-                                  return_resolution=True, is_training=True)
+                                  target_spacing=target_spacing,
+                                  return_resolution=True, is_training=True,
+                                  balanced_orientation_combos=balanced_orientation_combos)
         labelled_loader = DataLoader(labelled, batch_size=batch_size, shuffle=True,
-                                     num_workers=num_workers)
+                                     num_workers=num_workers,
+                                     persistent_workers=num_workers > 0)
     else:
         require_hr = mode in {"supervised", "semi_supervised"}
         labelled = SubjectDataset(train_dir, output_shape, require_hr=require_hr,
                                   spacing=spacing, jitter_mm=jitter_mm)
         labelled_loader = DataLoader(labelled, batch_size=batch_size, shuffle=True,
-                                     num_workers=num_workers, collate_fn=native_collate)
+                                     num_workers=num_workers, collate_fn=native_collate,
+                                     persistent_workers=num_workers > 0)
     unlabelled_loader = None
     if mode in {"self_supervised", "semi_supervised"}:
         root = unlabelled_dir or train_dir
         unlabelled = SubjectDataset(root, output_shape, require_hr=False,
                                     spacing=spacing, jitter_mm=jitter_mm)
         unlabelled_loader = DataLoader(unlabelled, batch_size=batch_size, shuffle=True,
-                                       num_workers=num_workers, collate_fn=native_collate)
+                                       num_workers=num_workers, collate_fn=native_collate,
+                                       persistent_workers=num_workers > 0)
 
     model = create_mshved(
         config="default", num_orientations=3, in_channels=1, out_channels=1,
@@ -231,14 +247,16 @@ def train_subject_model(
         smooth_fov=smooth_fov, fov_transition_width=fov_transition_width,
     ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-5)
-    supervised_loss = MSHVEDLoss(recon_loss_type=recon_loss_type, recon_weight=1.0,
-                                 kl_weight=kl_weight, use_perceptual=False, use_ssim=False,
-                                 orientation_weight=0.0)
+    supervised_loss = MSHVEDLoss(recon_loss_type=recon_loss_type, recon_weight=recon_weight,
+                                 kl_weight=kl_weight, use_perceptual=use_perceptual,
+                                 perceptual_weight=perceptual_weight,
+                                 perceptual_network=perceptual_network, is_fake_3d=is_fake_3d,
+                                 use_ssim=use_ssim, ssim_weight=ssim_weight,
+                                 orientation_weight=orientation_weight).to(device)
     acquisition_loss = ReconstructionLoss(recon_loss_type)
     os.makedirs(model_dir, exist_ok=True)
 
-    # Preemption for bin-packing is routine on this cluster, and without this a
-    # restarted job silently began again at epoch 0.
+    # Resume from the latest checkpoint in model_dir if none is given.
     if checkpoint is None:
         checkpoint = find_latest_checkpoint(model_dir)
         if checkpoint:
@@ -258,20 +276,23 @@ def train_subject_model(
 
     val_loader = None
     if val_dir:
-        # jitter_mm stays 0 here: a moving window would make val_ssl incomparable
-        # across epochs, which is the problem the all_combinations fix just removed
+        # No jitter for validation, so the metric is comparable across epochs.
         val_dataset = SubjectDataset(val_dir, output_shape, require_hr=(mode == "supervised"),
                                      spacing=spacing)
         val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False,
-                                num_workers=num_workers, collate_fn=native_collate)
+                                num_workers=num_workers, collate_fn=native_collate,
+                                persistent_workers=num_workers > 0)
 
     labelled_val_loader = None
     if synthetic_labelled and labelled_val_image_paths:
         labelled_val_loader = DataLoader(
             create_dataset(image_paths=labelled_val_image_paths, generator=generator,
+                           target_spacing=(generator_kwargs or {}).get("atlas_res",
+                                                                       [1.0, 1.0, 1.0]),
                            target_shape=list(output_shape), use_cache=use_cache,
                            return_resolution=True, is_training=False),
-            batch_size=batch_size, shuffle=False, num_workers=num_workers)
+            batch_size=batch_size, shuffle=False, num_workers=num_workers,
+            persistent_workers=num_workers > 0)
 
     labelled_iter = _cycle(labelled_loader)
     unlabelled_iter = _cycle(unlabelled_loader) if unlabelled_loader is not None else None
@@ -285,9 +306,7 @@ def train_subject_model(
     if state is not None and "scheduler_state_dict" in state:
         scheduler.load_state_dict(state["scheduler_state_dict"])
 
-    # fp16 needs a loss scaler; bf16 has fp32's exponent range and does not.
-    # The PoG fusion and the KL already force fp32 internally, so autocast only
-    # affects the conv stacks and the forward acquisition model.
+    # fp16 needs a loss scaler; bf16 does not.
     amp_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(mixed_precision)
     scaler = torch.amp.GradScaler(device.type, enabled=(mixed_precision == "fp16"))
 
@@ -302,14 +321,12 @@ def train_subject_model(
         "reconstruct_orientations": reconstruct_orientations,
         "decoder_upsample_mode": decoder_upsample_mode,
         "final_activation": final_activation,
-        # Saved so inference rebuilds the fusion exactly as trained. Before these
-        # were recorded, --fov_attenuation was silently ignored on this path.
+        # Saved so inference rebuilds the fusion exactly as trained.
         "use_fov_masks": use_fov_masks, "fov_attenuation": fov_attenuation,
         "smooth_fov": smooth_fov, "fov_transition_width": fov_transition_width,
     }
-    # Built once and reused for training_config.json, the wandb config and every
-    # checkpoint, so the three cannot drift. It records the *effective* values --
-    # defaults included -- not just what was typed on the command line.
+    # Shared by training_config.json, the wandb config and every checkpoint;
+    # records the effective values, defaults included.
     training_config = {
         "mode": mode,
         "epochs": epochs, "batch_size": batch_size, "learning_rate": learning_rate,
@@ -322,6 +339,11 @@ def train_subject_model(
         "enable_1to1_ssl": enable_1to1_ssl, "ssl_all_combinations": ssl_all_combinations,
         "lambda_ei": lambda_ei, "ei_max_degrees": ei_max_degrees,
         "ssl_rampup_epochs": ssl_rampup_epochs,
+        "recon_weight": recon_weight, "use_ssim": use_ssim, "ssim_weight": ssim_weight,
+        "use_perceptual": use_perceptual, "perceptual_weight": perceptual_weight,
+        "perceptual_network": perceptual_network, "is_fake_3d": is_fake_3d,
+        "orientation_weight": orientation_weight,
+        "balanced_orientation_combos": balanced_orientation_combos,
         "train_dir": str(train_dir), "unlabelled_dir": str(unlabelled_dir or train_dir),
         "val_dir": str(val_dir) if val_dir else None,
         "labelled_source": "synthetic_hr_volumes" if synthetic_labelled else "subject_folders",
@@ -334,9 +356,16 @@ def train_subject_model(
         "start_epoch": start_epoch,
         "model_parameters": sum(p.numel() for p in model.parameters()),
         "started": datetime.now().isoformat(timespec="seconds"),
+        "n_labelled_synthetic_val": len(labelled_val_loader.dataset) if labelled_val_loader else 0,
+        # Every parsed CLI argument, verbatim.
+        "cli": cli_args,
+        "command": " ".join(sys.argv),
+        **_git_state(),
     }
     with open(os.path.join(model_dir, "training_config.json"), "w") as handle:
-        json.dump({"model": model_config, "training": training_config}, handle, indent=2)
+        # default=str serialises non-JSON values such as Path.
+        json.dump({"model": model_config, "training": training_config}, handle, indent=2,
+                  default=str)
     print(f"Training configuration saved to: "
           f"{os.path.join(model_dir, 'training_config.json')}", flush=True)
 
@@ -347,8 +376,7 @@ def train_subject_model(
                          resume="allow" if checkpoint else False,
                          config={**training_config, **model_config})
     # Selection metric: HR reconstruction where labels exist, otherwise the
-    # acquisition-space SSL objective. Now that validation evaluates every held-out
-    # combination it is comparable across epochs, so it can be selected on.
+    # acquisition-space SSL objective.
     best_val = float("inf")
     if state is not None and state.get("val_loss") is not None:
         best_val = state["val_loss"]
@@ -356,6 +384,9 @@ def train_subject_model(
 
     global_step = resume_step
     for epoch in range(start_epoch, epochs):
+        # Reshuffle the balanced orientation-combo schedule each epoch.
+        if hasattr(labelled_loader.dataset, "set_epoch"):
+            labelled_loader.dataset.set_epoch(epoch)
         model.train()
         epoch_loss = 0.0
         epoch_parts = {key: 0.0 for key in
@@ -363,7 +394,14 @@ def train_subject_model(
         for _ in range(steps):
             optimizer.zero_grad()
             pieces = {}
-            loss = torch.zeros((), device=device)
+            step_loss = 0.0
+
+            def backprop(value):
+                # Backward runs outside autocast. Called once per forward (see ssl_step);
+                # gradients accumulate across calls.
+                with torch.autocast(device_type=device.type, enabled=False):
+                    scaler.scale(value).backward()
+
             with autocast():
                 if mode in {"supervised", "semi_supervised"}:
                     batch = next(labelled_iter)
@@ -385,8 +423,14 @@ def train_subject_model(
                     sup = supervised_loss(outputs["sr_output"].float(), target,
                                           outputs["posteriors"],
                                           orientation_outputs=None, return_components=True)
-                    pieces["supervised"] = sup["total"]
-                    loss = loss + lambda_sup * sup["total"]
+                    # Backprop now so the supervised graph is freed before the SSL forwards.
+                    backprop(lambda_sup * sup["total"])
+                    step_loss += float(lambda_sup * sup["total"].detach())
+                    pieces["supervised"] = sup["total"].detach()
+                    for part in ("reconstruction", "ssim", "perceptual", "kl"):
+                        if part in sup:
+                            pieces[f"sup_{part}"] = sup[part].detach()
+                    del outputs, sup, orientations, fov_masks, target
                 if mode in {"self_supervised", "semi_supervised"}:
                     batch = next(unlabelled_iter)
                     batch = {k: ([v.to(device) for v in value] if k in {"orientations", "fov_masks"}
@@ -396,13 +440,15 @@ def train_subject_model(
                                    lambda_1to1=lambda_1to1, lambda_dc=lambda_dc,
                                    all_combinations=ssl_all_combinations,
                                    enable_1to1=enable_1to1_ssl, kl_weight=kl_weight,
-                                   lambda_ei=lambda_ei, ei_max_degrees=ei_max_degrees)
+                                   lambda_ei=lambda_ei, ei_max_degrees=ei_max_degrees,
+                                   backward=backprop,
+                                   scale=_ssl_rampup(mode, global_step, steps,
+                                                     ssl_rampup_epochs))
                     pieces.update(ssl)
-                    loss = loss + _ssl_rampup(mode, global_step, steps,
-                                              ssl_rampup_epochs) * ssl["total"]
-            if not torch.isfinite(loss):
+                    step_loss += float(ssl["total"])
+                    del batch
+            if not math.isfinite(step_loss):
                 raise FloatingPointError(f"Non-finite loss at epoch {epoch}")
-            scaler.scale(loss).backward()
             if max_grad_norm > 0:
                 # unscale first, otherwise the clip threshold is applied to scaled grads
                 scaler.unscale_(optimizer)
@@ -412,14 +458,14 @@ def train_subject_model(
             scheduler.step()
             global_step += 1
             if run is not None and global_step % 20 == 0:
-                run.log({"train/step_loss": float(loss.detach()),
+                run.log({"train/step_loss": step_loss,
                          "train/learning_rate": scheduler.get_last_lr()[0],
-                         **{f"train/{k}": float(v.detach()) for k, v in pieces.items()
+                         **{f"train/{k}": float(v) for k, v in pieces.items()
                             if torch.is_tensor(v)}}, step=global_step)
-            epoch_loss += float(loss.detach())
+            epoch_loss += step_loss
             for key in epoch_parts:
                 if key in pieces:
-                    epoch_parts[key] += float(pieces[key].detach())
+                    epoch_parts[key] += float(pieces[key])
         divisor = max(steps, 1)
         message = f"Epoch {epoch + 1}/{epochs}: loss={epoch_loss / divisor:.6f}"
         if mode in {"self_supervised", "semi_supervised"}:
@@ -455,8 +501,7 @@ def train_subject_model(
                                                                 f"bottom: reconstruction)")
                                          for c, p in val_panels]} if val_panels else {})},
                     step=global_step)
-        # "hr_acs" is the headline supervised metric when labels exist; "ssl" is the
-        # acquisition-space objective otherwise. Never mix the two in one comparison.
+        # "hr_acs" when labels exist, otherwise the acquisition-space "ssl" objective.
         selection = val_metrics.get("hr_acs", val_metrics.get("ssl"))
 
         def _save(path, val):

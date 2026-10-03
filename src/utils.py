@@ -554,9 +554,14 @@ def save_training_config(model_dir, args, n_train_samples, n_val_samples):
         'blocks_up': getattr(args, 'blocks_up', [1, 1, 1]),
     }
 
+    # Every CLI argument verbatim, so flags not picked out above are still recorded.
+    import sys
+    config['cli'] = vars(args)
+    config['command'] = " ".join(sys.argv)
+
     config_path = os.path.join(model_dir, 'training_config.json')
     with open(config_path, 'w') as f:
-        json.dump(config, f, indent=2)
+        json.dump(config, f, indent=2, default=str)
 
     print(f"Training configuration saved to: {config_path}")
 

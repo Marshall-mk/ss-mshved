@@ -93,7 +93,7 @@ def load_mshved_from_checkpoint(checkpoint_path, device="cuda"):
     smooth_fov = model_config.get('smooth_fov', True)
     fov_attenuation = model_config.get('fov_attenuation', 1.0)
     fov_transition_width = model_config.get('fov_transition_width', 3.0)
-    # Checkpoints predating this key were all trained with masks.
+    # Defaults to True when the key is absent.
     use_fov_masks = model_config.get('use_fov_masks', True)
 
     params = {
@@ -226,12 +226,7 @@ def load_orthogonal_stacks_from_files(stack_paths, target_res=[1.0, 1.0, 1.0]):
 
         if reference_shape is None:
             reference_shape = volume_np.shape
-            # Capture the affine of the RAS-reoriented, resampled grid straight
-            # from the transformed MetaTensor. This MUST be used for the saved
-            # output: Orientationd has reordered the data array to RAS, so an
-            # affine rebuilt from the *original* orientation (create_isotropic_
-            # affine) would mis-describe it and mirror-flip the result for any
-            # non-RAS input (e.g. LAS acquisitions).
+            # Use the affine of the RAS-reoriented, resampled grid for the saved output.
             if hasattr(volume, "affine") and volume.affine is not None:
                 reference_affine = np.asarray(
                     volume.affine.cpu() if hasattr(volume.affine, "cpu")
@@ -239,9 +234,7 @@ def load_orthogonal_stacks_from_files(stack_paths, target_res=[1.0, 1.0, 1.0]):
                     dtype=np.float64,
                 )
 
-        # Scaling is deferred: both training paths derive ONE (low, high) and apply
-        # it to every stack, so normalising each stack here would distort their
-        # relative intensities. Stored raw, scaled jointly below.
+        # Stored raw; all stacks are scaled jointly below.
         lr_stacks_tensors[i] = torch.from_numpy(volume_np).float().unsqueeze(0)
 
     if reference_shape is None:
@@ -269,8 +262,7 @@ def load_orthogonal_stacks_from_files(stack_paths, target_res=[1.0, 1.0, 1.0]):
         # Correct grid for the RAS-reoriented data (handles non-RAS inputs).
         metadata['affine_isotropic'] = reference_affine
     else:
-        # Fallback (e.g. MetaTensor without affine): only correct if the input
-        # was already RAS, but preserves the previous behaviour.
+        # Fallback when the MetaTensor carries no affine; assumes RAS input.
         metadata['affine_isotropic'] = create_isotropic_affine(
             target_res, metadata['shape_isotropic'], metadata['affine_original']
         )
@@ -319,11 +311,7 @@ def load_fov_masks(fov_mask_paths, target_shape, device="cuda"):
 def _zero_uncovered(sr_np, fov_masks_tensor, pad_before, orig_shape):
     """Zero voxels that no stack observed.
 
-    Where every orientation is out of FOV, fov_attenuation strips all precision and
-    the Product of Gaussians falls back to the prior, which the decoder renders as
-    mid-grey -- brighter than brain tissue in places. Those voxels carry no
-    measurement, so the only defensible value is 0. The steps between regions with
-    different coverage are the "wedge" artifacts at stack boundaries.
+    These voxels carry no measurement; the fusion falls back to the prior there.
     """
     if not fov_masks_tensor:
         return sr_np

@@ -1047,6 +1047,9 @@ if __name__ == "__main__":
         mp.set_start_method("spawn", force=True)
     except RuntimeError:
         pass
+    # Share worker tensors through /dev/shm by name rather than one file
+    # descriptor per tensor.
+    mp.set_sharing_strategy("file_system")
 
     parser = argparse.ArgumentParser(description="Train MS-HVED with Orthogonal LR Stacks")
 
@@ -1089,7 +1092,7 @@ if __name__ == "__main__":
                         help="Randomly offset the reconstruction-grid centre by up to this "
                              "many mm per sample, so the training window moves instead of "
                              "showing the same central box every epoch. Training only; "
-                             "validation never jitters. 0 keeps the previous behaviour.")
+                             "validation never jitters. 0 disables.")
     parser.add_argument("--recon_spacing", type=float, default=1.0,
                         help="Isotropic voxel size (mm) of the native reconstruction grid. "
                              "Set it no coarser than the finest in-plane spacing across the "
@@ -1338,6 +1341,13 @@ if __name__ == "__main__":
             use_fov_masks=not args.no_fov_masks, fov_attenuation=args.fov_attenuation,
             smooth_fov=not args.no_smooth_fov, fov_transition_width=args.fov_transition_width,
             ssl_rampup_epochs=args.ssl_rampup_epochs,
+            recon_weight=args.recon_weight, use_ssim=args.use_ssim,
+            ssim_weight=args.ssim_weight, use_perceptual=args.use_perceptual,
+            perceptual_weight=args.perceptual_weight,
+            perceptual_network=args.perceptual_network, is_fake_3d=args.is_fake_3d,
+            orientation_weight=args.orientation_weight,
+            balanced_orientation_combos=args.balanced_orientation_combos,
+            cli_args=vars(args),
             labelled_image_paths=labelled_paths,
             labelled_val_image_paths=labelled_val_paths,
             generator_kwargs=generator_kwargs,

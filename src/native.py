@@ -46,21 +46,8 @@ def _isotropic_target(reference: "nib.Nifti1Image", output_shape, spacing: float
                       jitter_mm: float = 0.0):
     """An isotropic RAS grid of ``output_shape``, centred on the reference volume.
 
-    The reference stack's own affine must NOT be used as the reconstruction grid. It is
-    anisotropic for any clinical stack, so the "isotropic super-resolution" output would
-    inherit 5 mm voxels along one axis; and ``affine_resample_3d`` anchors the target
-    grid at voxel index 0, so a 128^3 window taken from a stack affine starts in a
-    corner of the head rather than covering it. Building the grid explicitly fixes both,
-    and removes the dependence on which orientation happens to be discovered first.
-
-    ``jitter_mm`` offsets the grid centre by up to that many mm along each world axis,
-    resampled per call. Without it the window never moves, so a 128 mm box on a 250 mm
-    stack shows the model the same central region every epoch and never the periphery --
-    while inference (infer.py) slides a window over the whole volume. This is the native
-    analogue of the RandSpatialCropd the synthetic pipeline already applies. Moving the
-    grid is safe here because the forward model projects into each stack's own native
-    geometry via its real affine, and ``return_valid`` masks whatever the prediction
-    does not cover. Keep it at 0 for validation so the metric stays comparable.
+    ``jitter_mm`` offsets the centre by a random amount of up to that many mm per world
+    axis on each call; keep it at 0 for validation.
     """
     ref_affine = np.asarray(reference.affine, dtype=np.float64)
     centre = nib.affines.apply_affine(
@@ -90,8 +77,7 @@ def _metadata(path: Path, target_affine, acquisition=None):
     axes = affine[:3, :3] / np.maximum(zooms, 1e-6)[None, :]
     return {
         "source_affine": affine.tolist(),
-        # native geometry, so the SSL loss can be taken against the acquired samples
-        # instead of against an interpolation of them
+        # native geometry of the acquired stack, used as the SSL target
         "source_shape": [int(v) for v in image.shape[:3]],
         "target_affine": np.asarray(target_affine, dtype=np.float32).tolist(),
         "acquisition_spacing": spacing.tolist(),
@@ -132,11 +118,7 @@ class SubjectDataset(Dataset):
         hr_path = _find_file(case, "hr", (".nii.gz",))
         reference = hr_path or next(p for p in paths if p is not None)
         ref_img = nib.load(str(reference))
-        # The HR affine is reused as the reconstruction grid only when it already *is*
-        # the grid we want: isotropic (the residual-PSF subtraction in acquisition.py is
-        # exact only then) and the right shape (affine_resample_3d anchors at voxel index
-        # 0, so a smaller window cut from a bigger HR grid starts in a corner of the head).
-        # Otherwise build the grid explicitly, exactly as for unlabelled subjects.
+        # Reuse the HR grid only if it is isotropic and already the target shape.
         target_affine = _isotropic_target(ref_img, self.output_shape, self.spacing,
                                           jitter_mm=self.jitter_mm)
         if hr_path is not None and _is_reusable_grid(ref_img, self.output_shape):
@@ -161,8 +143,7 @@ class SubjectDataset(Dataset):
                 native.append(None); native_affine.append(None); native_shape.append(None)
                 continue
             image = nib.load(str(path))
-            # one decode per stack: `value` is resampled onto the common grid in place,
-            # `raw` is kept as the native-geometry SSL target
+            # `value` is resampled onto the common grid; `raw` is the native-geometry SSL target
             raw = torch.from_numpy(np.asarray(image.get_fdata(), dtype=np.float32)).unsqueeze(0)
             value = raw.clone()
             source_affine = torch.as_tensor(image.affine, dtype=torch.float32)
@@ -225,11 +206,9 @@ def native_collate(batch):
 def _project(model_output, batch, b, index, native_space: bool):
     """Forward project one prediction into orientation ``index``.
 
-    ``native_space`` compares against the acquired samples in the stack's own geometry.
-    The alternative -- projecting onto the common grid and comparing with the resampled
-    stack -- makes the target an interpolation of the measurement, whose structure at
-    the slice pitch no reconstruction can reproduce, so part of the loss is a fit to the
-    interpolator rather than to the data.
+    With ``native_space`` the prediction is projected into the stack's own acquisition
+    geometry and compared with the acquired samples; otherwise it is projected onto the
+    common grid and compared with the resampled stack.
     """
     meta = batch["metadata"][b][index]
     if not native_space:
@@ -238,7 +217,7 @@ def _project(model_output, batch, b, index, native_space: bool):
     target = batch["native"][b][index]
     if target is None:
         return None, None, None
-    target = target.unsqueeze(0).to(model_output.device, model_output.dtype)
+    target = target.unsqueeze(0).to(model_output.device, torch.float32)
     predicted, valid = simulate_acquisition(
         model_output, meta, index,
         out_affine=batch["native_affine"][b][index],
@@ -247,13 +226,7 @@ def _project(model_output, batch, b, index, native_space: bool):
 
 
 def _acquisition_loss(loss_fn, predicted, target, valid):
-    """Loss over the voxels the prediction actually covers.
-
-    A native stack routinely extends well beyond the reconstructed volume; outside it
-    ``grid_sample`` extends the border, so those voxels carry no information and must
-    not enter the mean. Zero-filling instead of masking would dilute the loss by the
-    out-of-bounds fraction, which varies per stack.
-    """
+    """Loss restricted to the voxels the prediction covers (``valid``)."""
     if valid is None:
         return loss_fn(predicted, target)
     m = valid.expand_as(predicted)
@@ -282,24 +255,19 @@ def _random_rotation(max_degrees, device, dtype):
 
 
 def transform_volume(volume, max_degrees):
-    """Rotate a volume about its centre, returning it with a validity mask.
+    """Rotate a volume about its centre by a random rigid rotation.
 
-    Two things here are easy to get wrong.
-
-    **The rotation has to be conjugated by the patch aspect ratio.** ``affine_grid``
-    works in normalised coordinates where every axis spans [-1, 1], so on a
-    128x128x64 patch a plain rotation matrix applied there is a shear in physical
-    space, not a rotation -- it would stretch anatomy along the short axis and the
-    "equivariance" being enforced would be to the wrong group. Conjugating by
-    diag(extent/2) makes it a true rigid rotation for isotropic voxels.
-
-    **The mask is not optional.** Corners rotate out of the volume and ``grid_sample``
-    fills them with zeros; scoring the EI loss there teaches the network to paint
-    zero borders. The threshold keeps only voxels interpolated entirely from inside,
-    which also erodes the one-voxel boundary where interpolation mixes in the fill.
+    Returns the rotated volume and a mask of voxels sampled entirely from inside the
+    original. The rotation is applied in physical space, so it stays rigid on non-cubic
+    patches. Computed in float32.
     """
+    with torch.autocast(device_type=volume.device.type, enabled=False):
+        return _transform_volume(volume.float(), max_degrees)
+
+
+def _transform_volume(volume, max_degrees):
     shape = volume.shape[2:]
-    device, dtype = volume.device, volume.dtype
+    device = volume.device
     rotation = _random_rotation(max_degrees, device, torch.float32)
 
     # grid_sample's last axis is ordered (W, H, D), the reverse of the tensor's
@@ -311,7 +279,7 @@ def transform_volume(volume, max_degrees):
     theta = torch.zeros(1, 3, 4, device=device, dtype=torch.float32)
     theta[0, :3, :3] = matrix
     grid = F.affine_grid(theta, (1, 1, *shape), align_corners=False)
-    grid = grid.to(dtype).expand(volume.shape[0], -1, -1, -1, -1)
+    grid = grid.expand(volume.shape[0], -1, -1, -1, -1)
 
     rotated = F.grid_sample(volume, grid, mode="bilinear", padding_mode="zeros",
                             align_corners=False)
@@ -330,103 +298,127 @@ def _masked_loss(loss_fn, prediction, target, valid):
 
 def ssl_step(model, batch, loss_fn, lambda_2to1=1.0, lambda_1to1=0.0, lambda_dc=0.0,
              all_combinations=False, enable_1to1=False, kl_weight=1.0,
-             native_space=True, lambda_ei=0.0, ei_max_degrees=15.0):
-    """Compute acquisition-space SSL losses for one native batch."""
+             native_space=True, lambda_ei=0.0, ei_max_degrees=15.0,
+             backward=None, scale=1.0):
+    """Compute acquisition-space SSL losses for one native batch.
+
+    ``backward``: if given, each forward's weighted contribution is backpropagated as soon
+    as it is computed, so only one forward graph is held at a time; ``parts`` then holds
+    detached values for logging. With ``backward=None``, ``parts["total"]`` is the
+    graph-attached loss.
+
+    ``scale`` multiplies every term (the semi-supervised ramp-up).
+    """
+    mask_all = batch["orientation_mask"]
+    device = mask_all.device
+    plans = [torch.nonzero(mask_all[b], as_tuple=False).flatten().tolist()
+             for b in range(mask_all.shape[0])]
+
+    # Denominators up front, so contributions can be backpropagated immediately.
+    n_2to1 = sum((len(a) if all_combinations else 1) for a in plans if len(a) >= 3)
+    n_1to1 = sum(2 for a in plans if enable_1to1 and len(a) == 2)
+    count = max(n_2to1 + n_1to1, 1)
+    # data consistency is averaged over every (subject, orientation) pair
+    dc_count = max(sum(len(a) for a in plans if len(a) >= 2), 1)
+    ei_count = max(sum(1 for a in plans if len(a) >= 2), 1)
+
     zero = batch["orientations"][0].new_zeros(())
-    parts = {"ssl_2to1": zero.clone(), "ssl_1to1": zero.clone(),
-             "data_consistency": zero.clone(), "kl": zero.clone(),
-             "ei": zero.clone()}
-    count = 0
-    dc_count = 0
-    ei_count = 0
-    for b in range(batch["orientation_mask"].shape[0]):
-        available = torch.nonzero(batch["orientation_mask"][b], as_tuple=False).flatten().tolist()
+    parts = {k: zero.clone() for k in ("ssl_2to1", "ssl_1to1", "data_consistency", "kl", "ei")}
+    graph_total = zero.clone()
+
+    def commit(contribution, logs):
+        nonlocal graph_total
+        if backward is not None:
+            backward(contribution * scale)
+        else:
+            graph_total = graph_total + contribution
+        for key, value in logs.items():
+            parts[key] = parts[key] + value.detach()
+
+    for b, available in enumerate(plans):
         if len(available) < 2:
             continue
-        # One random held-out orientation per iteration, so over training every
-        # orientation gets held out; `available[-1]` always held out sagittal.
-        if all_combinations:
-            held_out = available
-        else:
-            held_out = [available[int(torch.randint(len(available), (1,)).item())]]
-        for held in held_out:
-            if len(available) >= 3:
+        sample_fov = [v[b:b + 1] for v in batch["fov_masks"]]
+        inputs = [v[b:b + 1] for v in batch["orientations"]]
+
+        # Hold out one random orientation per iteration.
+        if len(available) >= 3:
+            if all_combinations:
+                held_out = available
+            else:
+                held_out = [available[int(torch.randint(len(available), (1,)).item())]]
+            for held in held_out:
                 held = int(held)
-                source_mask = torch.tensor([[i in available and i != held for i in range(3)]], device=batch["orientation_mask"].device)
-                inputs = [v[b:b + 1] for v in batch["orientations"]]
-                outputs = model(inputs, orientation_mask=source_mask,
-                                fov_masks=[v[b:b + 1] for v in batch["fov_masks"]])
-                predicted, target, valid = _project(outputs["sr_output"], batch, b, held, native_space)
+                source_mask = torch.tensor([[i in available and i != held for i in range(3)]],
+                                           device=device)
+                outputs = model(inputs, orientation_mask=source_mask, fov_masks=sample_fov)
+                predicted, target, valid = _project(outputs["sr_output"], batch, b, held,
+                                                    native_space)
                 if predicted is None:
                     continue
-                parts["ssl_2to1"] = parts["ssl_2to1"] + _acquisition_loss(loss_fn, predicted, target, valid)
-                parts["kl"] = parts["kl"] + model_kl(outputs)
-                count += 1
+                loss = _acquisition_loss(loss_fn, predicted, target, valid) / count
+                kl = model_kl(outputs) / count
+                commit(lambda_2to1 * loss + kl_weight * kl, {"ssl_2to1": loss, "kl": kl})
+
         if enable_1to1 and len(available) == 2:
             for source, held in ((available[0], available[1]), (available[1], available[0])):
-                source_mask = torch.tensor([[i == source for i in range(3)]], device=batch["orientation_mask"].device)
-                inputs = [v[b:b + 1] for v in batch["orientations"]]
-                outputs = model(inputs, orientation_mask=source_mask,
-                                fov_masks=[v[b:b + 1] for v in batch["fov_masks"]])
-                # `held` is the orientation being predicted, not `source`; the previous
-                # version reused a stale `held` from the 2->1 loop above.
-                predicted, target, valid = _project(outputs["sr_output"], batch, b, int(held), native_space)
+                source_mask = torch.tensor([[i == source for i in range(3)]], device=device)
+                outputs = model(inputs, orientation_mask=source_mask, fov_masks=sample_fov)
+                # `held` is the orientation being predicted, not `source`.
+                predicted, target, valid = _project(outputs["sr_output"], batch, b, int(held),
+                                                    native_space)
                 if predicted is None:
                     continue
-                parts["ssl_1to1"] = parts["ssl_1to1"] + _acquisition_loss(loss_fn, predicted, target, valid)
-                parts["kl"] = parts["kl"] + model_kl(outputs)
-                count += 1
+                loss = _acquisition_loss(loss_fn, predicted, target, valid) / count
+                kl = model_kl(outputs) / count
+                commit(lambda_1to1 * loss + kl_weight * kl, {"ssl_1to1": loss, "kl": kl})
+
         if lambda_dc > 0 or lambda_ei > 0:
-            full_mask = batch["orientation_mask"][b:b + 1]
-            sample_fov = [v[b:b + 1] for v in batch["fov_masks"]]
-            outputs = model([v[b:b + 1] for v in batch["orientations"]], orientation_mask=full_mask,
-                            fov_masks=sample_fov)
+            # DC and EI share this forward (EI's target is its output), so they are
+            # committed together.
+            full_mask = mask_all[b:b + 1]
+            outputs = model(inputs, orientation_mask=full_mask, fov_masks=sample_fov)
+            contribution = zero.clone()
+            logs = {}
 
-        if lambda_ei > 0:
-            # Equivariant Imaging (Chen et al., ICCV 2021). Measurement consistency
-            # says nothing about the nullspace of A -- for thick-slice stacks that is
-            # most of the through-plane detail. Rotating the ANATOMY while holding the
-            # acquisition operator fixed moves that nullspace relative to the tissue,
-            # so requiring R(A(Tx)) = Tx constrains directions no stack ever observed.
-            # The operator must not be rotated with the object: doing both is a change
-            # of coordinates and teaches nothing.
-            rotated, valid_g = transform_volume(outputs["sr_output"], ei_max_degrees)
-            virtual = []
-            for i in range(3):
-                if i in available:
-                    virtual.append(simulate_acquisition(rotated, batch["metadata"][b][i], i))
-                else:
-                    virtual.append(torch.zeros_like(rotated))
-            regenerated = model(virtual, orientation_mask=full_mask, fov_masks=sample_fov)
-            parts["ei"] = parts["ei"] + _masked_loss(
-                loss_fn, regenerated["sr_output"], rotated, valid_g)
-            ei_count += 1
+            if lambda_ei > 0:
+                # Equivariant Imaging (Chen et al., ICCV 2021): rotate the reconstruction,
+                # re-measure it with the fixed acquisition operators, and require the
+                # re-reconstruction to match.
+                rotated, valid_g = transform_volume(outputs["sr_output"], ei_max_degrees)
+                virtual = [simulate_acquisition(rotated, batch["metadata"][b][i], i)
+                           if i in available else torch.zeros_like(rotated) for i in range(3)]
+                regenerated = model(virtual, orientation_mask=full_mask, fov_masks=sample_fov)
+                ei = _masked_loss(loss_fn, regenerated["sr_output"].float(), rotated,
+                                  valid_g) / ei_count
+                contribution = contribution + lambda_ei * ei
+                logs["ei"] = ei
 
-        if lambda_dc > 0:
-            for i in available:
-                projected, target, valid = _project(outputs["sr_output"], batch, b, int(i), native_space)
-                if projected is None:
-                    continue
-                parts["data_consistency"] = parts["data_consistency"] + _acquisition_loss(
-                    loss_fn, projected, target, valid)
-                dc_count += 1
-    denom = max(count, 1)
-    for key in ("ssl_2to1", "ssl_1to1", "kl"):
-        parts[key] = parts[key] / denom
-    # data consistency accumulates once per available orientation, so it has its own
-    # divisor; sharing `count` scaled it with the number of stacks per subject.
-    parts["data_consistency"] = parts["data_consistency"] / max(dc_count, 1)
-    parts["ei"] = parts["ei"] / max(ei_count, 1)
-    total = (lambda_2to1 * parts["ssl_2to1"] + lambda_1to1 * parts["ssl_1to1"]
-             + lambda_dc * parts["data_consistency"] + lambda_ei * parts["ei"]
-             + kl_weight * parts["kl"])
-    parts["total"] = total
+            if lambda_dc > 0:
+                dc = zero.clone()
+                for i in available:
+                    projected, target, valid = _project(outputs["sr_output"], batch, b, int(i),
+                                                        native_space)
+                    if projected is None:
+                        continue
+                    dc = dc + _acquisition_loss(loss_fn, projected, target, valid)
+                dc = dc / dc_count
+                contribution = contribution + lambda_dc * dc
+                logs["data_consistency"] = dc
+
+            commit(contribution, logs)
+
+    detached_total = (lambda_2to1 * parts["ssl_2to1"] + lambda_1to1 * parts["ssl_1to1"]
+                      + lambda_dc * parts["data_consistency"] + lambda_ei * parts["ei"]
+                      + kl_weight * parts["kl"]) * scale
+    parts["total"] = detached_total if backward is not None else graph_total * scale
     return parts
 
 
 def model_kl(outputs):
-    value = outputs["sr_output"].new_zeros(())
+    value = outputs["sr_output"].new_zeros((), dtype=torch.float32)
     for mu, logvar in outputs["posteriors"]:
+        mu, logvar = mu.float(), logvar.float()
         value = value + 0.5 * (mu.square() + logvar.exp() - logvar - 1).mean()
     return value
 

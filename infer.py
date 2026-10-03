@@ -341,8 +341,7 @@ def predict_single_volume_chunked(
                 sr_np = sr.squeeze().cpu().numpy().astype(np.float32)
                 sr_np = np.clip(sr_np, 0, 1)
                 if fov_full is not None:
-                    # Voxels no stack observed: the PoG falls back to the prior there
-                    # and the decoder renders it mid-grey. No measurement, so zero.
+                    # Zero voxels that no stack observed.
                     missing = None
                     for m in fov_full:
                         mm = m.numpy() > 0.5
@@ -617,8 +616,7 @@ if __name__ == "__main__":
         fov_overrides["fov_transition_width"] = args.fov_transition_width
     residual_override = True if args.global_residual else (False if args.no_global_residual else None)
 
-    # _load is bound at definition time: folder mode rebinds the module-global
-    # name to this function, so looking it up by name here would recurse forever.
+    # Bound at definition time; folder mode rebinds the global name below.
     def load_with_overrides(checkpoint_path, device="cuda",
                             _load=load_mshved_from_checkpoint):
         model, checkpoint = _load(checkpoint_path, device)
