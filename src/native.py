@@ -13,6 +13,7 @@ from torch.utils.data import Dataset
 
 from .acquisition import simulate_acquisition
 from .data import affine_resample_3d, resample_with_fov_mask
+from .losses import KLDivergence
 
 
 ORIENTATIONS = ("axial", "coronal", "sagittal")
@@ -309,6 +310,10 @@ def ssl_step(model, batch, loss_fn, lambda_2to1=1.0, lambda_1to1=0.0, lambda_dc=
     graph-attached loss.
 
     ``scale`` multiplies every term (the semi-supervised ramp-up).
+
+    The KL term is the same multi-scale KL as the supervised loss (``model_kl``), taken
+    on every forward pass that is backpropagated (hold-outs, the full-orientation
+    forward, and the EI re-reconstruction) and averaged over them.
     """
     mask_all = batch["orientation_mask"]
     device = mask_all.device
@@ -322,6 +327,10 @@ def ssl_step(model, batch, loss_fn, lambda_2to1=1.0, lambda_1to1=0.0, lambda_dc=
     # data consistency is averaged over every (subject, orientation) pair
     dc_count = max(sum(len(a) for a in plans if len(a) >= 2), 1)
     ei_count = max(sum(1 for a in plans if len(a) >= 2), 1)
+    # one KL per backpropagated forward
+    full_forwards = (sum(1 for a in plans if len(a) >= 2) * (1 + (lambda_ei > 0))
+                     if (lambda_dc > 0 or lambda_ei > 0) else 0)
+    kl_count = max(n_2to1 + n_1to1 + full_forwards, 1)
 
     zero = batch["orientations"][0].new_zeros(())
     parts = {k: zero.clone() for k in ("ssl_2to1", "ssl_1to1", "data_consistency", "kl", "ei")}
@@ -358,7 +367,7 @@ def ssl_step(model, batch, loss_fn, lambda_2to1=1.0, lambda_1to1=0.0, lambda_dc=
                 if predicted is None:
                     continue
                 loss = _acquisition_loss(loss_fn, predicted, target, valid) / count
-                kl = model_kl(outputs) / count
+                kl = model_kl(outputs) / kl_count
                 commit(lambda_2to1 * loss + kl_weight * kl, {"ssl_2to1": loss, "kl": kl})
 
         if enable_1to1 and len(available) == 2:
@@ -371,7 +380,7 @@ def ssl_step(model, batch, loss_fn, lambda_2to1=1.0, lambda_1to1=0.0, lambda_dc=
                 if predicted is None:
                     continue
                 loss = _acquisition_loss(loss_fn, predicted, target, valid) / count
-                kl = model_kl(outputs) / count
+                kl = model_kl(outputs) / kl_count
                 commit(lambda_1to1 * loss + kl_weight * kl, {"ssl_1to1": loss, "kl": kl})
 
         if lambda_dc > 0 or lambda_ei > 0:
@@ -379,8 +388,9 @@ def ssl_step(model, batch, loss_fn, lambda_2to1=1.0, lambda_1to1=0.0, lambda_dc=
             # committed together.
             full_mask = mask_all[b:b + 1]
             outputs = model(inputs, orientation_mask=full_mask, fov_masks=sample_fov)
-            contribution = zero.clone()
-            logs = {}
+            kl = model_kl(outputs) / kl_count
+            contribution = kl_weight * kl
+            logs = {"kl": kl}
 
             if lambda_ei > 0:
                 # Equivariant Imaging (Chen et al., ICCV 2021): rotate the reconstruction,
@@ -392,8 +402,10 @@ def ssl_step(model, batch, loss_fn, lambda_2to1=1.0, lambda_1to1=0.0, lambda_dc=
                 regenerated = model(virtual, orientation_mask=full_mask, fov_masks=sample_fov)
                 ei = _masked_loss(loss_fn, regenerated["sr_output"].float(), rotated,
                                   valid_g) / ei_count
-                contribution = contribution + lambda_ei * ei
+                kl_regenerated = model_kl(regenerated) / kl_count
+                contribution = contribution + lambda_ei * ei + kl_weight * kl_regenerated
                 logs["ei"] = ei
+                logs["kl"] = logs["kl"] + kl_regenerated
 
             if lambda_dc > 0:
                 dc = zero.clone()
@@ -416,10 +428,13 @@ def ssl_step(model, batch, loss_fn, lambda_2to1=1.0, lambda_1to1=0.0, lambda_dc=
     return parts
 
 
+_KL = KLDivergence()
+
+
 def model_kl(outputs):
-    value = outputs["sr_output"].new_zeros((), dtype=torch.float32)
-    for mu, logvar in outputs["posteriors"]:
-        mu, logvar = mu.float(), logvar.float()
-        value = value + 0.5 * (mu.square() + logvar.exp() - logvar - 1).mean()
-    return value
+    """Multi-scale KL of one forward pass: the same term as the supervised loss
+    (``MSHVEDLoss``), each scale weighted by its spatial size relative to the largest."""
+    if not outputs["posteriors"]:
+        return outputs["sr_output"].new_zeros((), dtype=torch.float32)
+    return _KL.multi_scale(outputs["posteriors"], use_volume_heuristic=True)
 
