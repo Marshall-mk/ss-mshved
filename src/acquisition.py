@@ -14,6 +14,8 @@ The quadrature rule is adapted from hydra-inr/src/psf.py.
 import math
 from typing import Dict, Optional, Sequence, Tuple
 
+import warnings
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -71,7 +73,36 @@ def _quadrature(metadata: Dict, device, dtype):
         widths[slice_axis] = spacing[slice_axis] * float(metadata.get("fwhm_factor", 1.0))
 
     if metadata.get("subtract_target_psf", True):
+        # Remove the target grid's own PSF so it is not counted twice. This is only
+        # defined PER AXIS where the acquisition is COARSER than the target voxel:
+        # widths**2 - r0**2 is negative otherwise, and clamping it to zero silently
+        # turns a mis-specified forward model into "apply no blur". Clamping is still
+        # the right numeric choice -- a coarse reconstruction cannot be un-blurred --
+        # but the condition is recorded and warned about rather than absorbed.
         r0 = _target_fwhm(metadata)
+        # Strict `<` fires on a grid that MATCHES the acquisition, because
+        # widths**2 - r0**2 lands a few ULP below zero. Only a genuinely coarser
+        # target is a problem, so compare with a tolerance relative to r0**2.
+        invalid = (widths ** 2) < (r0 ** 2) * (1.0 - 1e-6)
+        if bool(invalid.any()):
+            axes_bad = [i for i in range(3) if bool(invalid[i])]
+            metadata["psf_clamped_axes"] = axes_bad
+            if not metadata.get("_psf_clamp_warned"):
+                metadata["_psf_clamp_warned"] = True
+                detail = ", ".join(
+                    f"axis {i}: acquisition {float(widths[i]):.3f} mm < target {r0:.3f} mm"
+                    for i in axes_bad)
+                warnings.warn(
+                    f"subtract_target_psf: the target grid is coarser than the "
+                    f"acquisition on {len(axes_bad)} axis/axes ({detail}). The residual "
+                    f"PSF is undefined there and is clamped to zero, so the projection "
+                    f"is SMOOTHER than the acquired stack and metrics computed against "
+                    f"it carry a ceiling below 1. Reconstruct at or below the "
+                    f"acquisition spacing, or pass "
+                    f"metadata['subtract_target_psf']='auto' to acknowledge it.",
+                    stacklevel=3)
+        else:
+            metadata["psf_clamped_axes"] = []
         widths = torch.sqrt(torch.clamp(widths ** 2 - r0 ** 2, min=0.0))
 
     node_counts = [in_plane, in_plane, in_plane]

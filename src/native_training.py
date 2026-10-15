@@ -5,6 +5,8 @@ import math
 import json
 import os
 import sys
+import time
+from collections import defaultdict
 from datetime import datetime
 
 import torch
@@ -382,6 +384,20 @@ def train_subject_model(
         best_val = state["val_loss"]
         print(f"Best validation from checkpoint: {best_val:.6f}", flush=True)
 
+    # SSMSHVED_PROFILE_STEPS=N: time each phase of a step (GPU-synchronised) for N
+    # steps after a 3-step warm-up, print the breakdown and stop.
+    profile_steps = int(os.environ.get("SSMSHVED_PROFILE_STEPS", "0"))
+    timings, profiled = defaultdict(float), 0
+    clock = [time.perf_counter()]
+
+    def tick(name):
+        if profile_steps:
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            now = time.perf_counter()
+            timings[name] += now - clock[0]
+            clock[0] = now
+
     global_step = resume_step
     for epoch in range(start_epoch, epochs):
         # Reshuffle the balanced orientation-combo schedule each epoch.
@@ -396,11 +412,15 @@ def train_subject_model(
             pieces = {}
             step_loss = 0.0
 
-            def backprop(value):
+            def backprop(value, phase="ssl"):
                 # Backward runs outside autocast. Called once per forward (see ssl_step);
                 # gradients accumulate across calls.
+                tick(f"{phase}_forward")
                 with torch.autocast(device_type=device.type, enabled=False):
                     scaler.scale(value).backward()
+                tick(f"{phase}_backward")
+
+            tick("logging/other")
 
             with autocast():
                 if mode in {"supervised", "semi_supervised"}:
@@ -418,13 +438,19 @@ def train_subject_model(
                         mask = batch["orientation_mask"].to(device)
                         fov_masks = [v.to(device).float() for v in batch["fov_masks"]]
                         target = batch["target"].to(device).float()
+                    tick("labelled_data")
                     outputs = model(orientations, orientation_mask=mask,
                                     fov_masks=fov_masks)
-                    sup = supervised_loss(outputs["sr_output"].float(), target,
-                                          outputs["posteriors"],
-                                          orientation_outputs=None, return_components=True)
+                    # The supervised loss runs in float32 with autocast disabled; SSIM
+                    # and the perceptual network are not accurate in bf16.
+                    with torch.autocast(device_type=device.type, enabled=False):
+                        sup = supervised_loss(outputs["sr_output"].float(), target,
+                                              [(mu.float(), lv.float())
+                                               for mu, lv in outputs["posteriors"]],
+                                              orientation_outputs=None,
+                                              return_components=True)
                     # Backprop now so the supervised graph is freed before the SSL forwards.
-                    backprop(lambda_sup * sup["total"])
+                    backprop(lambda_sup * sup["total"], phase="supervised")
                     step_loss += float(lambda_sup * sup["total"].detach())
                     pieces["supervised"] = sup["total"].detach()
                     for part in ("reconstruction", "ssim", "perceptual", "kl"):
@@ -436,6 +462,7 @@ def train_subject_model(
                     batch = {k: ([v.to(device) for v in value] if k in {"orientations", "fov_masks"}
                                  else value.to(device) if torch.is_tensor(value) else value)
                              for k, value in batch.items()}
+                    tick("unlabelled_data")
                     ssl = ssl_step(model, batch, acquisition_loss, lambda_2to1=lambda_2to1,
                                    lambda_1to1=lambda_1to1, lambda_dc=lambda_dc,
                                    all_combinations=ssl_all_combinations,
@@ -447,6 +474,7 @@ def train_subject_model(
                     pieces.update(ssl)
                     step_loss += float(ssl["total"])
                     del batch
+                    tick("ssl_forward")
             if not math.isfinite(step_loss):
                 raise FloatingPointError(f"Non-finite loss at epoch {epoch}")
             if max_grad_norm > 0:
@@ -457,6 +485,22 @@ def train_subject_model(
             scaler.update()
             scheduler.step()
             global_step += 1
+            tick("optimizer")
+            if profile_steps:
+                profiled += 1
+                if profiled == 3:
+                    timings.clear()
+                elif profiled == profile_steps + 3:
+                    total = sum(timings.values())
+                    print(f"\nProfile over {profile_steps} steps "
+                          f"({total / profile_steps:.2f} s/step):", flush=True)
+                    for name, seconds in sorted(timings.items(), key=lambda kv: -kv[1]):
+                        print(f"  {name:<18} {seconds / profile_steps:7.3f} s/step "
+                              f"{100 * seconds / total:5.1f}%", flush=True)
+                    if device.type == "cuda":
+                        print(f"  peak GPU memory {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB",
+                              flush=True)
+                    return model
             if run is not None and global_step % 20 == 0:
                 run.log({"train/step_loss": step_loss,
                          "train/learning_rate": scheduler.get_last_lr()[0],
@@ -516,8 +560,17 @@ def train_subject_model(
             _save(os.path.join(model_dir, "mshved_native_best.pth"), best_val)
             print(f"  saved best (val={best_val:.6f})", flush=True)
 
-        if (epoch + 1) % save_interval == 0 or epoch == epochs - 1:
-            _save(os.path.join(model_dir, f"checkpoint_epoch_{epoch + 1}.pth"), selection)
+        # Checkpoint every epoch so a killed job loses at most one epoch. Only every
+        # `save_interval`-th checkpoint is kept; the previous one is removed once the
+        # new one is in place. Writing to a temporary file and renaming it means a kill
+        # mid-save never leaves a truncated checkpoint for auto-resume to pick up.
+        path = os.path.join(model_dir, f"checkpoint_epoch_{epoch + 1}.pth")
+        _save(path + ".tmp", selection)
+        os.replace(path + ".tmp", path)
+        if epoch % save_interval != 0:
+            previous = os.path.join(model_dir, f"checkpoint_epoch_{epoch}.pth")
+            if os.path.exists(previous):
+                os.remove(previous)
     if run is not None:
         run.finish()
     return model
