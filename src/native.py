@@ -18,9 +18,10 @@ from .data import affine_resample_3d, resample_with_fov_mask
 ORIENTATIONS = ("axial", "coronal", "sagittal")
 
 
-def discover_subject_dirs(root: str) -> List[str]:
-    root = Path(root)
-    return sorted(str(p) for p in root.iterdir() if p.is_dir())
+def discover_subject_dirs(root) -> List[str]:
+    """Subject folders under ``root``, or under each of several roots (a list)."""
+    roots = [root] if isinstance(root, (str, Path)) else list(root)
+    return sorted(str(p) for r in roots for p in Path(r).iterdir() if p.is_dir())
 
 
 def _find_file(case: Path, stem: str, suffixes):

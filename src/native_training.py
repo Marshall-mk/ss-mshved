@@ -179,7 +179,7 @@ def evaluate_subject_model(model, loader, device, acquisition_loss, mode,
 
 
 def train_subject_model(
-    mode, train_dir, model_dir, val_dir=None, unlabelled_dir=None,
+    mode, labelled_dir, model_dir, val_dir=None, unlabelled_dir=None,
     output_shape=(128, 128, 128), spacing=1.0, jitter_mm=0.0,
     epochs=100, batch_size=1, learning_rate=1e-4,
     device="cuda", num_workers=0, checkpoint=None, num_scales=4, init_filters=32,
@@ -223,17 +223,18 @@ def train_subject_model(
         labelled_loader = DataLoader(labelled, batch_size=batch_size, shuffle=True,
                                      num_workers=num_workers,
                                      persistent_workers=num_workers > 0)
-    else:
-        require_hr = mode in {"supervised", "semi_supervised"}
-        labelled = SubjectDataset(train_dir, output_shape, require_hr=require_hr,
+    elif mode in {"supervised", "semi_supervised"}:
+        labelled = SubjectDataset(labelled_dir, output_shape, require_hr=True,
                                   spacing=spacing, jitter_mm=jitter_mm)
         labelled_loader = DataLoader(labelled, batch_size=batch_size, shuffle=True,
                                      num_workers=num_workers, collate_fn=native_collate,
                                      persistent_workers=num_workers > 0)
+    else:
+        # Self-supervised training draws only from the unlabelled loader.
+        labelled = labelled_loader = None
     unlabelled_loader = None
     if mode in {"self_supervised", "semi_supervised"}:
-        root = unlabelled_dir or train_dir
-        unlabelled = SubjectDataset(root, output_shape, require_hr=False,
+        unlabelled = SubjectDataset(unlabelled_dir, output_shape, require_hr=False,
                                     spacing=spacing, jitter_mm=jitter_mm)
         unlabelled_loader = DataLoader(unlabelled, batch_size=batch_size, shuffle=True,
                                        num_workers=num_workers, collate_fn=native_collate,
@@ -346,10 +347,11 @@ def train_subject_model(
         "perceptual_network": perceptual_network, "is_fake_3d": is_fake_3d,
         "orientation_weight": orientation_weight,
         "balanced_orientation_combos": balanced_orientation_combos,
-        "train_dir": str(train_dir), "unlabelled_dir": str(unlabelled_dir or train_dir),
+        "labelled_dir": str(labelled_dir) if labelled_dir else None,
+        "unlabelled_dir": str(unlabelled_dir) if unlabelled_dir else None,
         "val_dir": str(val_dir) if val_dir else None,
         "labelled_source": "synthetic_hr_volumes" if synthetic_labelled else "subject_folders",
-        "n_labelled": len(labelled),
+        "n_labelled": len(labelled) if labelled is not None else 0,
         "n_unlabelled": len(unlabelled_loader.dataset) if unlabelled_loader else 0,
         "n_val": len(val_loader.dataset) if val_loader else 0,
         "n_labelled_val": len(labelled_val_image_paths or []),
@@ -401,7 +403,7 @@ def train_subject_model(
     global_step = resume_step
     for epoch in range(start_epoch, epochs):
         # Reshuffle the balanced orientation-combo schedule each epoch.
-        if hasattr(labelled_loader.dataset, "set_epoch"):
+        if labelled_loader is not None and hasattr(labelled_loader.dataset, "set_epoch"):
             labelled_loader.dataset.set_epoch(epoch)
         model.train()
         epoch_loss = 0.0

@@ -1057,12 +1057,21 @@ if __name__ == "__main__":
     # available for backwards-compatible synthetic supervised training.
     parser.add_argument("--mode", type=str, default="supervised",
                         choices=["supervised", "self_supervised", "semi_supervised"])
-    parser.add_argument("--train_subject_dir", type=str, default=None,
-                        help="Root of subject folders with optional hr.nii.gz and registered stacks")
-    parser.add_argument("--unlabelled_subject_dir", type=str, default=None,
-                        help="Root of subject folders used for self-supervised training")
-    parser.add_argument("--val_subject_dir", type=str, default=None,
-                        help="Optional validation subject-folder root")
+    # Subject folders hold registered stacks ({axial,coronal,sagittal}.nii.gz) and,
+    # when labelled, hr.nii.gz. Each argument takes one or more roots, which are pooled.
+    #   supervised:       labels from --labelled_subject_dir or --csv_file (HR volumes)
+    #   self_supervised:  --unlabelled_subject_dir only
+    #   semi_supervised:  both a labelled source and --unlabelled_subject_dir
+    parser.add_argument("--labelled_subject_dir", "--train_subject_dir",
+                        dest="labelled_subject_dir", type=str, nargs="+", default=None,
+                        help="Labelled subject folders (with hr.nii.gz) for the supervised "
+                             "loss. --train_subject_dir is the old name.")
+    parser.add_argument("--unlabelled_subject_dir", type=str, nargs="+", default=None,
+                        help="Subject folders for the self-supervised losses, e.g. real + "
+                             "simulated subjects")
+    parser.add_argument("--val_subject_dir", type=str, nargs="+", default=None,
+                        help="Validation subject folders: SSL loss on all, HR L1 on those "
+                             "with hr.nii.gz")
     parser.add_argument("--lambda_sup", type=float, default=1.0)
     parser.add_argument("--lambda_2to1", type=float, default=1.0)
     parser.add_argument("--lambda_1to1", type=float, default=0.0)
@@ -1278,7 +1287,7 @@ if __name__ == "__main__":
             print("  Recommendation: Set --orientation_weight 0.0 for cleaner metrics.")
             print("="*80 + "\n")
 
-    native_requested = (args.train_subject_dir is not None or
+    native_requested = (args.labelled_subject_dir is not None or
                         args.unlabelled_subject_dir is not None or
                         args.mode != "supervised")
     if native_requested:
@@ -1298,9 +1307,10 @@ if __name__ == "__main__":
                 base_dir=args.base_dir, split="val", model_dir=args.model_dir,
                 mri_classifications=args.mri_classes, acquisition_types=acquisition_types,
                 filter_4d=not args.no_filter_4d)
-        if args.train_subject_dir is None and labelled_paths is None:
-            raise ValueError("--train_subject_dir (subject folders) or --csv_file "
-                             "(HR volumes) is required for native training")
+        if (args.mode in {"supervised", "semi_supervised"}
+                and args.labelled_subject_dir is None and labelled_paths is None):
+            raise ValueError("--labelled_subject_dir (subject folders) or --csv_file "
+                             f"(HR volumes) is required for {args.mode} training")
         if args.mode in {"self_supervised", "semi_supervised"} and args.unlabelled_subject_dir is None:
             raise ValueError("--unlabelled_subject_dir is required for self/semi-supervised training")
         generator_kwargs = dict(
@@ -1316,7 +1326,7 @@ if __name__ == "__main__":
             prob_obliqueness=args.prob_obliqueness, obliqueness_range=args.obliqueness_range,
         )
         train_subject_model(
-            mode=args.mode, train_dir=args.train_subject_dir, model_dir=args.model_dir,
+            mode=args.mode, labelled_dir=args.labelled_subject_dir, model_dir=args.model_dir,
             val_dir=args.val_subject_dir, unlabelled_dir=args.unlabelled_subject_dir,
             output_shape=tuple(args.output_shape), spacing=args.recon_spacing,
             jitter_mm=args.patch_jitter_mm,

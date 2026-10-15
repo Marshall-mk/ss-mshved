@@ -83,7 +83,9 @@ class SliceProfilePhysics(nn.Module):
         kernel_size = int(math.ceil(scale * 3)) 
         if kernel_size % 2 == 0: kernel_size += 1
         
-        grid = torch.linspace(-kernel_size//2, kernel_size//2, kernel_size, device=device)
+        # Centred integer offsets. (The previous linspace(-k//2, k//2, k) evaluated -k//2 as
+        # (-k)//2, which shifted the grid by half a voxel and stretched it.)
+        grid = (torch.arange(kernel_size, device=device) - kernel_size // 2).float()
         
         # Normalize grid relative to slice thickness (0.5 = half thickness)
         x = grid / scale 
@@ -614,6 +616,20 @@ def build_lr_affine(
     return T_lr
 
 
+def _quantile(x: torch.Tensor, q: float) -> torch.Tensor:
+    """``torch.quantile`` (linear interpolation) without its 16M-element input limit."""
+    x = x.flatten()
+    if x.numel() <= 16_000_000:
+        return torch.quantile(x, q)
+    position = q * (x.numel() - 1)
+    lower = int(math.floor(position))
+    below = torch.kthvalue(x, lower + 1).values
+    if position == lower:
+        return below
+    above = torch.kthvalue(x, lower + 2).values
+    return below + (above - below) * (position - lower)
+
+
 def affine_resample_3d(
     volume: torch.Tensor,
     source_affine: torch.Tensor,
@@ -944,10 +960,14 @@ class MRIArtifactSimulator(torch.nn.Module):
         outputs = []
         fov_mask_outputs = []
         true_lr_outputs = [] if return_intermediate else None
+        # Per batch element, how the true LR stack was sampled from the HR grid (None if
+        # it was not downsampled); read by utils/create_ssl_subjects.py.
+        self.last_geometry = []
 
         for b in range(batch_size):
             img = image[b]  # (C, D, H, W)
             original_input_shape = img.shape[1:]  # Store original spatial shape (D, H, W)
+            geometry = None
             acq_res = acquisition_res[b] if acquisition_res.ndim > 1 else acquisition_res
             acq_res = acq_res.to(device)
 
@@ -956,6 +976,44 @@ class MRIArtifactSimulator(torch.nn.Module):
                 thk = thk.to(device)
             else:
                 thk = acq_res
+
+            # --- STEP 0: Obliqueness ---
+            # An oblique stack is simulated in its own frame: the HR volume is resampled
+            # once onto a rotated HR-resolution grid (same shape, rotated about the volume
+            # centre), and steps 1-4 then blur and down-sample along that grid's axes, so
+            # the slice profile follows the stack's own slice normal. `frame_affine` maps
+            # working-grid voxels to the HR world frame (identity rotation if not oblique).
+            vol_res = self.volume_res.to(device)
+            hr_affine = torch.diag(
+                torch.tensor([vol_res[0], vol_res[1], vol_res[2], 1.0], device=device)
+            )
+            frame_affine = hr_affine
+            frame_support = None
+            downsampled = bool(((acq_res / vol_res).max() > 1.1).item())
+            if (
+                self.enable_obliqueness
+                and downsampled
+                and self.obliqueness_range > 0
+                and torch.rand(1).item() < self.prob_obliqueness
+            ):
+                max_rad = self.obliqueness_range * math.pi / 180.0
+                angles = [
+                    torch.empty(1, device=device).uniform_(-max_rad, max_rad).item()
+                    for _ in range(3)
+                ]
+                rotation = euler_to_rotation_matrix(*angles, device=device).to(hr_affine)
+                centre = hr_affine[:3, :3] @ torch.tensor(
+                    [(s - 1) / 2.0 for s in original_input_shape], device=device
+                ) + hr_affine[:3, 3]
+                frame_affine = hr_affine.clone()
+                frame_affine[:3, :3] = rotation @ hr_affine[:3, :3]
+                frame_affine[:3, 3] = rotation @ (hr_affine[:3, 3] - centre) + centre
+                shape = tuple(original_input_shape)
+                # 1 where the rotated grid lies inside the HR volume
+                frame_support = affine_resample_3d(
+                    torch.ones_like(img[:1]), hr_affine, frame_affine, shape, mode="nearest"
+                )
+                img = affine_resample_3d(img, hr_affine, frame_affine, shape, mode="bilinear")
 
             # --- STEP 1: PSF Blurring (Slice Profile / Partial Volume) ---
             img = self.physics_engine(
@@ -1028,6 +1086,12 @@ class MRIArtifactSimulator(torch.nn.Module):
                 cropped_fft = torch.fft.ifftshift(cropped_fft, dim=(1, 2, 3))
                 scale_factor = new_size / original_shape[spatial_axis]
                 img = torch.real(torch.fft.ifftn(cropped_fft, dim=(1, 2, 3))) * scale_factor
+                # FFT cropping samples working-grid index n = m * hr_size / lr_size along
+                # the slice axis, starting at n = 0: the true LR affine.
+                lr_affine = frame_affine.clone()
+                lr_affine[:3, downsample_axis] *= original_shape[spatial_axis] / new_size
+                geometry = {"axis": downsample_axis, "affine": lr_affine.cpu(),
+                            "hr_affine": hr_affine.cpu(), "oblique": frame_support is not None}
 
                 support_mask = torch.ones(1, *img.shape[1:], device=device)
 
@@ -1068,77 +1132,20 @@ class MRIArtifactSimulator(torch.nn.Module):
 
                 if self.enable_obliqueness:
                     # --- Affine-based resampling path ---
-                    vol_res = self.volume_res.to(device)
-                    hr_affine = torch.diag(
-                        torch.tensor([vol_res[0], vol_res[1], vol_res[2], 1.0], device=device)
+                    if frame_support is not None:
+                        # Rotated-grid voxels outside the HR volume carry no signal.
+                        support_mask = support_mask * affine_resample_3d(
+                            frame_support, frame_affine, lr_affine,
+                            tuple(img.shape[1:]), mode="nearest",
+                        )
+                    if return_intermediate:
+                        true_lr_img = img.clone()
+                    # Register the LR stack to the HR grid where its samples actually are.
+                    img, fov_mask = resample_with_fov_mask(
+                        img, lr_affine, hr_affine,
+                        tuple(target_shape), mode="bilinear",
+                        support_mask=support_mask,
                     )
-                    lr_native_shape = tuple(img.shape[1:])
-
-                    # Sample rotation angles
-                    rotation_angles = None
-                    if (
-                        self.obliqueness_range > 0
-                        and torch.rand(1).item() < self.prob_obliqueness
-                    ):
-                        max_rad = self.obliqueness_range * math.pi / 180.0
-                        rx = torch.empty(1, device=device).uniform_(-max_rad, max_rad).item()
-                        ry = torch.empty(1, device=device).uniform_(-max_rad, max_rad).item()
-                        rz = torch.empty(1, device=device).uniform_(-max_rad, max_rad).item()
-                        rotation_angles = (rx, ry, rz)
-
-                    # Build aligned LR affine
-                    lr_affine_aligned = build_lr_affine(
-                        hr_affine=hr_affine,
-                        through_plane_axis=downsample_axis,
-                        lr_spacing_tp=acq_res[downsample_axis].item(),
-                        hr_spacing_tp=vol_res[downsample_axis].item(),
-                        lr_shape=lr_native_shape,
-                        hr_shape=tuple(target_shape),
-                    )
-
-                    if rotation_angles is not None:
-                        # Build oblique LR affine
-                        lr_affine_oblique = build_lr_affine(
-                            hr_affine=hr_affine,
-                            through_plane_axis=downsample_axis,
-                            lr_spacing_tp=acq_res[downsample_axis].item(),
-                            hr_spacing_tp=vol_res[downsample_axis].item(),
-                            lr_shape=lr_native_shape,
-                            hr_shape=tuple(target_shape),
-                            rotation_angles=rotation_angles,
-                        )
-
-                        # Transform aligned LR -> oblique scanner space
-                        oblique_lr = affine_resample_3d(
-                            img, lr_affine_aligned, lr_affine_oblique,
-                            lr_native_shape, mode="bilinear",
-                        )
-                        oblique_support = affine_resample_3d(
-                            support_mask, lr_affine_aligned, lr_affine_oblique,
-                            lr_native_shape, mode="nearest",
-                        )
-
-                        # Capture true LR if requested
-                        if return_intermediate:
-                            true_lr_img = oblique_lr.clone()
-
-                        # Register oblique LR -> HR grid. The support mask
-                        # carries both oblique out-of-bounds and FOV drops.
-                        img, fov_mask = resample_with_fov_mask(
-                            oblique_lr, lr_affine_oblique, hr_affine,
-                            tuple(target_shape), mode="bilinear",
-                            support_mask=oblique_support,
-                        )
-                    else:
-                        # No rotation — direct axis-aligned resampling
-                        if return_intermediate:
-                            true_lr_img = img.clone()
-
-                        img, fov_mask = resample_with_fov_mask(
-                            img, lr_affine_aligned, hr_affine,
-                            tuple(target_shape), mode="bilinear",
-                            support_mask=support_mask,
-                        )
                 else:
                     # --- Existing F.interpolate path ---
                     # Capture true LR if requested (before upsample)
@@ -1172,6 +1179,7 @@ class MRIArtifactSimulator(torch.nn.Module):
             else:
                 fov_mask = torch.zeros(1, *img.shape[1:], device=device)
             fov_mask_outputs.append(fov_mask.unsqueeze(0))
+            self.last_geometry.append(geometry)
 
             # Store true LR output if capturing intermediates
             if return_intermediate:
@@ -1553,8 +1561,8 @@ class HRLRDataGenerator:
     @staticmethod
     def _normalize_lr_volume(lr_b: torch.Tensor) -> torch.Tensor:
         """Soft-clip and min-max normalize a single LR volume to [0, 1]."""
-        low = torch.quantile(lr_b, 0.005)
-        high = torch.quantile(lr_b, 0.995)
+        low = _quantile(lr_b, 0.005)
+        high = _quantile(lr_b, 0.995)
         lr_b = torch.clamp(lr_b, low, high)
         min_val = lr_b.min()
         max_val = lr_b.max()
@@ -1605,8 +1613,8 @@ class HRLRDataGenerator:
         hr_norm_stats = []
         for b in range(batch_size):
             hr_b = hr_augmented[b]
-            low = torch.quantile(hr_b, 0.005)
-            high = torch.quantile(hr_b, 0.995)
+            low = _quantile(hr_b, 0.005)
+            high = _quantile(hr_b, 0.995)
             hr_norm_stats.append((low, high))
 
         # === STEP 2: CREATE THREE ORTHOGONAL LR STACKS ===
@@ -1653,6 +1661,8 @@ class HRLRDataGenerator:
         lr_stacks = []
         true_lr_stacks = []
         fov_masks = []
+        # last_geometry[stack][b]: see MRIArtifactSimulator.last_geometry
+        self.last_geometry = []
 
         for stack_idx in range(3):
             lr_images = hr_degraded.clone()
@@ -1681,6 +1691,7 @@ class HRLRDataGenerator:
             else:
                 lr_images, stack_fov_masks = result
             fov_masks.append(stack_fov_masks)
+            self.last_geometry.append(self.artifact_simulator.last_geometry)
 
             # === STEP 5: REALISTIC LR INTENSITY NORMALIZATION ===
             if self.clip_to_unit_range:
@@ -1759,8 +1770,8 @@ class HRLRDataGenerator:
         hr_norm_stats = []
         for b in range(batch_size):
             hr_b = hr_augmented[b]
-            low = torch.quantile(hr_b, 0.005)
-            high = torch.quantile(hr_b, 0.995)
+            low = _quantile(hr_b, 0.005)
+            high = _quantile(hr_b, 0.995)
             hr_norm_stats.append((low, high))
 
         all_lr_stacks = []
