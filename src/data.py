@@ -1010,8 +1010,11 @@ class MRIArtifactSimulator(torch.nn.Module):
                 frame_affine[:3, 3] = rotation @ (hr_affine[:3, 3] - centre) + centre
                 shape = tuple(original_input_shape)
                 # 1 where the rotated grid lies inside the HR volume
+                # A plain tensor, like the axis-aligned path's support (ones_like would
+                # inherit MetaTensor from img and break collation of mixed batches).
                 frame_support = affine_resample_3d(
-                    torch.ones_like(img[:1]), hr_affine, frame_affine, shape, mode="nearest"
+                    torch.ones(1, *shape, device=device, dtype=img.dtype),
+                    hr_affine, frame_affine, shape, mode="nearest",
                 )
                 img = affine_resample_3d(img, hr_affine, frame_affine, shape, mode="bilinear")
 

@@ -6,6 +6,9 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 import torch.multiprocessing as mp
+
+# Set the sharing strategy for multiprocessing
+mp.set_sharing_strategy("file_system")
 from datetime import datetime
 from tqdm import tqdm
 from typing import List
@@ -645,7 +648,7 @@ def train_mshved_model(
                     scheduler.step()
 
             else:
-                # Single-variation mode (original behavior)
+                # Single-variation mode
                 lr_stacks_list, target_img, resolutions_list, thicknesses_list, orientation_mask, fov_masks = batch_data
                 orientations = lr_stacks_list
 
@@ -1047,9 +1050,6 @@ if __name__ == "__main__":
         mp.set_start_method("spawn", force=True)
     except RuntimeError:
         pass
-    # Share worker tensors through /dev/shm by name rather than one file
-    # descriptor per tensor.
-    mp.set_sharing_strategy("file_system")
 
     parser = argparse.ArgumentParser(description="Train MS-HVED with Orthogonal LR Stacks")
 
@@ -1159,9 +1159,10 @@ if __name__ == "__main__":
                         help="Reconstruction loss type")
     parser.add_argument("--recon_weight", type=float, default=0.4, help="Reconstruction loss weight")
     parser.add_argument("--kl_weight", type=float, default=0.1, help="KL divergence weight")
-    parser.add_argument("--kl_anneal_steps", type=int, default=10000,
-                        help="Native training: linear KL warm-up (steps), shared by the "
-                             "supervised and self-supervised KL terms; 0 disables it")
+    parser.add_argument("--kl_anneal_epochs", type=float, default=10,
+                        help="Native training: linear KL warm-up in epochs (scales with the "
+                             "dataset size), shared by the supervised and self-supervised "
+                             "KL terms; 0 disables it")
     parser.add_argument("--perceptual_weight", type=float, default=0.1, help="Perceptual loss weight")
     parser.add_argument("--ssim_weight", type=float, default=0.1, help="SSIM loss weight")
     parser.add_argument("--orientation_weight", type=float, default=0.4, help="orientation reconstruction weight")
@@ -1344,7 +1345,7 @@ if __name__ == "__main__":
             lambda_2to1=args.lambda_2to1, lambda_1to1=args.lambda_1to1,
             lambda_dc=args.lambda_dc, enable_1to1_ssl=args.enable_1to1_ssl,
             ssl_all_combinations=args.ssl_all_combinations, kl_weight=args.kl_weight,
-            kl_anneal_steps=args.kl_anneal_steps,
+            kl_anneal_epochs=args.kl_anneal_epochs,
             lambda_ei=args.lambda_ei, ei_max_degrees=args.ei_max_degrees,
             reconstruct_orientations=not args.no_reconstruct_orientations,
             save_interval=args.save_interval, mixed_precision=args.mixed_precision,

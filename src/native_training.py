@@ -186,7 +186,7 @@ def train_subject_model(
     blocks_down=(1, 2, 2, 4), blocks_up=(1, 1, 1), final_activation="clamp",
     decoder_upsample_mode="trilinear", recon_loss_type="charbonnier",
     lambda_sup=1.0, lambda_2to1=1.0, lambda_1to1=0.0, lambda_dc=0.0,
-    enable_1to1_ssl=False, ssl_all_combinations=False, kl_weight=0.1, kl_anneal_steps=10000,
+    enable_1to1_ssl=False, ssl_all_combinations=False, kl_weight=0.1, kl_anneal_epochs=10,
     lambda_ei=0.0, ei_max_degrees=15.0,
     reconstruct_orientations=False, save_interval=10,
     mixed_precision="no", max_grad_norm=1.0, warmup_ratio=0.05,
@@ -340,7 +340,7 @@ def train_subject_model(
         "recon_loss_type": recon_loss_type,
         "lambda_sup": lambda_sup, "lambda_2to1": lambda_2to1,
         "lambda_1to1": lambda_1to1, "lambda_dc": lambda_dc, "kl_weight": kl_weight,
-        "kl_anneal_steps": kl_anneal_steps,
+        "kl_anneal_epochs": kl_anneal_epochs,
         "enable_1to1_ssl": enable_1to1_ssl, "ssl_all_combinations": ssl_all_combinations,
         "lambda_ei": lambda_ei, "ei_max_degrees": ei_max_degrees,
         "ssl_rampup_epochs": ssl_rampup_epochs,
@@ -416,11 +416,13 @@ def train_subject_model(
             pieces = {}
             step_loss = 0.0
 
-            # One KL schedule for both branches: linear warm-up over kl_anneal_steps,
-            # driven by the global step so it survives a resume. Validation uses the
-            # full weight so the selection metric stays comparable across epochs.
-            kl_now = kl_weight * (min(global_step / kl_anneal_steps, 1.0)
-                                  if kl_anneal_steps > 0 else 1.0)
+            # One KL schedule for both branches: linear warm-up over kl_anneal_epochs
+            # (so it scales with the dataset), driven by the global step so it survives
+            # a resume. Validation uses the full weight so the selection metric stays
+            # comparable across epochs.
+            anneal_steps = kl_anneal_epochs * steps
+            kl_now = kl_weight * (min(global_step / anneal_steps, 1.0)
+                                  if anneal_steps > 0 else 1.0)
             supervised_loss.kl_weight = kl_now
 
             def backprop(value, phase="ssl"):
