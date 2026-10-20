@@ -921,58 +921,65 @@ def train_mshved_model(
                 )
                 accelerator.print(f"✓ Saved best model (val_loss: {val_loss:.4f}): {best_model_path}")
 
-        # Save checkpoint
-        if (epoch + 1) % save_interval == 0:
-            accelerator.wait_for_everyone()
-            if accelerator.is_main_process:
-                checkpoint_path = os.path.join(
-                    model_dir, f"mshved_orthogonal_epoch_{epoch + 1:04d}.pth"
-                )
+        # Checkpoint every epoch so a preempted job loses at most one epoch. Only every
+        # `save_interval`-th checkpoint is kept; the previous one is removed once the new
+        # one is in place, and writing to a temporary file first means a kill mid-save
+        # never leaves a truncated checkpoint for auto-resume to pick up.
+        accelerator.wait_for_everyone()
+        if accelerator.is_main_process:
+            checkpoint_path = os.path.join(
+                model_dir, f"mshved_orthogonal_epoch_{epoch + 1:04d}.pth"
+            )
 
-                model_config = build_model_config(
-                    num_orientations=3,
-                    num_scales=num_scales,
-                    output_shape=output_shape,
-                    reconstruct_orientations=reconstruct_orientations,
-                    decoder_upsample_mode=decoder_upsample_mode,
-                    final_activation=final_activation,
-                    init_filters=init_filters,
-                    blocks_down=tuple(blocks_down) if blocks_down else None,
-                    blocks_up=tuple(blocks_up) if blocks_up else None,
-                    global_residual=global_residual,
-                    smooth_fov=smooth_fov,
-                    fov_attenuation=fov_attenuation,
-                    fov_transition_width=fov_transition_width,
-                    use_kaiming_init=use_kaiming_init,
-                )
+            model_config = build_model_config(
+                num_orientations=3,
+                num_scales=num_scales,
+                output_shape=output_shape,
+                reconstruct_orientations=reconstruct_orientations,
+                decoder_upsample_mode=decoder_upsample_mode,
+                final_activation=final_activation,
+                init_filters=init_filters,
+                blocks_down=tuple(blocks_down) if blocks_down else None,
+                blocks_up=tuple(blocks_up) if blocks_up else None,
+                global_residual=global_residual,
+                smooth_fov=smooth_fov,
+                fov_attenuation=fov_attenuation,
+                fov_transition_width=fov_transition_width,
+                use_kaiming_init=use_kaiming_init,
+            )
 
-                training_config = {
-                    "learning_rate": learning_rate,
-                    "kl_weight": kl_weight,
-                    "recon_weight": recon_weight,
-                    "ssim_weight": ssim_weight,
-                    "perceptual_weight": perceptual_weight,
-                    "perceptual_network": perceptual_network,
-                    "is_fake_3d": is_fake_3d,
-                    "orientation_weight": orientation_weight,
-                    "balanced_orientation_combos": balanced_orientation_combos,
-                }
+            training_config = {
+                "learning_rate": learning_rate,
+                "kl_weight": kl_weight,
+                "recon_weight": recon_weight,
+                "ssim_weight": ssim_weight,
+                "perceptual_weight": perceptual_weight,
+                "perceptual_network": perceptual_network,
+                "is_fake_3d": is_fake_3d,
+                "orientation_weight": orientation_weight,
+                "balanced_orientation_combos": balanced_orientation_combos,
+            }
 
-                unwrapped_model = accelerator.unwrap_model(model)
-                save_model_checkpoint(
-                    filepath=checkpoint_path,
-                    model=unwrapped_model,
-                    optimizer=optimizer,
-                    epoch=epoch,
-                    loss=avg_loss,
-                    val_loss=val_loss,
-                    model_type="mshved",
-                    model_config=model_config,
-                    scheduler_state_dict=scheduler.state_dict(),
-                    val_metrics=val_metrics,
-                    training_config=training_config,
-                )
-                accelerator.print(f"Saved checkpoint: {checkpoint_path}")
+            unwrapped_model = accelerator.unwrap_model(model)
+            save_model_checkpoint(
+                filepath=checkpoint_path + ".tmp",
+                model=unwrapped_model,
+                optimizer=optimizer,
+                epoch=epoch,
+                loss=avg_loss,
+                val_loss=val_loss,
+                model_type="mshved",
+                model_config=model_config,
+                scheduler_state_dict=scheduler.state_dict(),
+                val_metrics=val_metrics,
+                training_config=training_config,
+            )
+            os.replace(checkpoint_path + ".tmp", checkpoint_path)
+            if epoch % save_interval != 0:
+                previous = os.path.join(model_dir, f"mshved_orthogonal_epoch_{epoch:04d}.pth")
+                if os.path.exists(previous):
+                    os.remove(previous)
+            accelerator.print(f"Saved checkpoint: {checkpoint_path}")
 
     # Close CSV file
     if accelerator.is_main_process and csv_file is not None:
