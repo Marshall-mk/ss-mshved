@@ -196,7 +196,7 @@ def train_subject_model(
     recon_weight=1.0, use_ssim=False, ssim_weight=0.0, use_perceptual=False,
     perceptual_weight=0.0, perceptual_network="alex", is_fake_3d=False,
     orientation_weight=0.0, balanced_orientation_combos=False,
-    ssl_rampup_epochs=0,
+    ssl_rampup_epochs=0, ssl_every=1, init_weights=None, coarsen_ssl_targets=False,
     labelled_image_paths=None, labelled_val_image_paths=None,
     generator_kwargs=None, use_cache=False,
 ):
@@ -234,8 +234,10 @@ def train_subject_model(
         labelled = labelled_loader = None
     unlabelled_loader = None
     if mode in {"self_supervised", "semi_supervised"}:
+        ssl_target_mm = spacing if coarsen_ssl_targets else None
         unlabelled = SubjectDataset(unlabelled_dir, output_shape, require_hr=False,
-                                    spacing=spacing, jitter_mm=jitter_mm)
+                                    spacing=spacing, jitter_mm=jitter_mm,
+                                    ssl_target_mm=ssl_target_mm)
         unlabelled_loader = DataLoader(unlabelled, batch_size=batch_size, shuffle=True,
                                        num_workers=num_workers, collate_fn=native_collate,
                                        persistent_workers=num_workers > 0)
@@ -249,6 +251,10 @@ def train_subject_model(
         use_fov_masks=use_fov_masks, fov_attenuation=fov_attenuation,
         smooth_fov=smooth_fov, fov_transition_width=fov_transition_width,
     ).to(device)
+    model_config_args = {"final_activation": final_activation, "use_fov_masks": use_fov_masks,
+                         "fov_attenuation": fov_attenuation, "smooth_fov": smooth_fov,
+                         "fov_transition_width": fov_transition_width,
+                         "init_filters": init_filters, "num_scales": num_scales}
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-5)
     supervised_loss = MSHVEDLoss(recon_loss_type=recon_loss_type, recon_weight=recon_weight,
                                  kl_weight=kl_weight, kl_annealing=False,
@@ -277,12 +283,25 @@ def train_subject_model(
         start_epoch = state.get("epoch", -1) + 1
         resume_step = state.get("global_step", 0) or 0
         print(f"Resuming from epoch {start_epoch}", flush=True)
+    elif init_weights:
+        # Fine-tuning: weights only. Optimiser, schedule and epoch count start afresh.
+        init = torch.load(init_weights, map_location=device)
+        model.load_state_dict(init["model_state_dict"])
+        source = init.get("model_config") or {}
+        for key in ("final_activation", "use_fov_masks", "fov_attenuation", "smooth_fov",
+                    "fov_transition_width", "init_filters", "num_scales"):
+            if key in source and source[key] != model_config_args.get(key):
+                print(f"WARNING: init_weights {key}={source[key]!r}, this run uses "
+                      f"{model_config_args.get(key)!r}", flush=True)
+        print(f"Initialised weights from {init_weights}", flush=True)
+        del init
 
     val_loader = None
     if val_dir:
         # No jitter for validation, so the metric is comparable across epochs.
         val_dataset = SubjectDataset(val_dir, output_shape, require_hr=(mode == "supervised"),
-                                     spacing=spacing)
+                                     spacing=spacing,
+                                     ssl_target_mm=spacing if coarsen_ssl_targets else None)
         val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False,
                                 num_workers=num_workers, collate_fn=native_collate,
                                 persistent_workers=num_workers > 0)
@@ -343,7 +362,9 @@ def train_subject_model(
         "kl_anneal_epochs": kl_anneal_epochs,
         "enable_1to1_ssl": enable_1to1_ssl, "ssl_all_combinations": ssl_all_combinations,
         "lambda_ei": lambda_ei, "ei_max_degrees": ei_max_degrees,
-        "ssl_rampup_epochs": ssl_rampup_epochs,
+        "ssl_rampup_epochs": ssl_rampup_epochs, "ssl_every": ssl_every,
+        "init_weights": str(init_weights) if init_weights else None,
+        "coarsen_ssl_targets": coarsen_ssl_targets,
         "recon_weight": recon_weight, "use_ssim": use_ssim, "ssim_weight": ssim_weight,
         "use_perceptual": use_perceptual, "perceptual_weight": perceptual_weight,
         "perceptual_network": perceptual_network, "is_fake_3d": is_fake_3d,
@@ -470,7 +491,10 @@ def train_subject_model(
                         if part in sup:
                             pieces[f"sup_{part}"] = sup[part].detach()
                     del outputs, sup, orientations, fov_masks, target
-                if mode in {"self_supervised", "semi_supervised"}:
+                # semi-supervised: the SSL term on every ssl_every-th step only, so the
+                # small unlabelled set is not cycled once per labelled batch
+                if mode == "self_supervised" or (mode == "semi_supervised"
+                                                 and global_step % ssl_every == 0):
                     batch = next(unlabelled_iter)
                     batch = {k: ([v.to(device) for v in value] if k in {"orientations", "fov_masks"}
                                  else value.to(device) if torch.is_tensor(value) else value)

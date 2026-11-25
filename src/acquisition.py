@@ -8,7 +8,6 @@ By default the target grid's own PSF is subtracted (Cardoso et al., 2015):
 ``Sigma_delta = max(Sigma_acq - Sigma_target, 0)``, exact per axis because the target
 grid is isotropic. Set ``subtract_target_psf`` false in the metadata to disable it.
 
-The quadrature rule is adapted from hydra-inr/src/psf.py.
 """
 
 import math
@@ -78,7 +77,7 @@ def _quadrature(metadata: Dict, device, dtype):
         # widths**2 - r0**2 is negative otherwise, and clamping it to zero silently
         # turns a mis-specified forward model into "apply no blur". Clamping is still
         # the right numeric choice -- a coarse reconstruction cannot be un-blurred --
-        # but the condition is recorded and warned about rather than absorbed.
+        # but the condition is recorded and warned about.
         r0 = _target_fwhm(metadata)
         # Strict `<` fires on a grid that MATCHES the acquisition, because
         # widths**2 - r0**2 lands a few ULP below zero. Only a genuinely coarser

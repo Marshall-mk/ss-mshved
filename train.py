@@ -1091,6 +1091,13 @@ if __name__ == "__main__":
                         help="Semi-supervised only: ramp the self-supervised term in with "
                              "exp(-5(1-t)^2) over this many epochs (Laine & Aila 2017). "
                              "0 = full weight from the start.")
+    parser.add_argument("--ssl_every", type=int, default=1,
+                        help="Semi-supervised only: take the self-supervised term on every "
+                             "N-th step (default 1 = every step).")
+    parser.add_argument("--init_weights", type=str, default=None,
+                        help="Initialise the model from this checkpoint's weights only "
+                             "(fresh optimiser, schedule and epoch count), e.g. to fine-tune "
+                             "a supervised model. Ignored when resuming a checkpoint.")
     parser.add_argument("--lambda_ei", type=float, default=0.0,
                         help="Equivariant Imaging weight. Rotates the reconstruction, "
                              "re-measures it with the same fixed acquisition operators, "
@@ -1109,6 +1116,12 @@ if __name__ == "__main__":
                              "many mm per sample, so the training window moves instead of "
                              "showing the same central box every epoch. Training only; "
                              "validation never jitters. 0 disables.")
+    parser.add_argument("--coarsen_ssl_targets", action="store_true",
+                        help="Resample the native SSL target stacks so no axis is finer "
+                             "than --recon_spacing (Gaussian-filtered, as "
+                             "acquisition_metrics.py --inplane_mm). Without it, stacks finer "
+                             "than the reconstruction grid leave an SSL residual the model "
+                             "cannot remove.")
     parser.add_argument("--recon_spacing", type=float, default=1.0,
                         help="Isotropic voxel size (mm) of the native reconstruction grid. "
                              "Set it no coarser than the finest in-plane spacing across the "
@@ -1362,7 +1375,8 @@ if __name__ == "__main__":
             log_images=args.log_images, image_interval=args.image_interval,
             use_fov_masks=not args.no_fov_masks, fov_attenuation=args.fov_attenuation,
             smooth_fov=not args.no_smooth_fov, fov_transition_width=args.fov_transition_width,
-            ssl_rampup_epochs=args.ssl_rampup_epochs,
+            ssl_rampup_epochs=args.ssl_rampup_epochs, ssl_every=args.ssl_every,
+            init_weights=args.init_weights, coarsen_ssl_targets=args.coarsen_ssl_targets,
             recon_weight=args.recon_weight, use_ssim=args.use_ssim,
             ssim_weight=args.ssim_weight, use_perceptual=args.use_perceptual,
             perceptual_weight=args.perceptual_weight,

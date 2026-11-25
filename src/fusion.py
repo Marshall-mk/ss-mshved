@@ -64,6 +64,14 @@ class ProductOfGaussians(nn.Module):
         g3d = g3d / g3d.sum()
         return g3d.reshape(1, 1, size, size, size)
 
+    @staticmethod
+    def _make_gaussian_kernel_1d(sigma: float, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        """Normalised 1D Gaussian (K,); its outer product^3 is _make_gaussian_kernel_3d."""
+        radius = max(int(3 * sigma + 0.5), 1)  # 3-sigma rule
+        coords = torch.arange(2 * radius + 1, device=device, dtype=dtype) - radius
+        g1d = torch.exp(-0.5 * (coords / sigma) ** 2)
+        return g1d / g1d.sum()
+
     def smooth_fov_mask(self, fov_mask: torch.Tensor) -> torch.Tensor:
         """
         Smooth a binary FOV mask into a continuous confidence map.
@@ -92,21 +100,28 @@ class ProductOfGaussians(nn.Module):
             # No smoothing — original hard boundary
             return 1.0 - fov_mask.float() * self.fov_attenuation
 
-        # Cache kernel per (sigma, device) to avoid re-creation every call
-        cache_key = (sigma, str(fov_mask.device))
+        # Cache the 1D kernel per (sigma, device) to avoid re-creation every call
+        cache_key = (sigma, str(fov_mask.device), "1d")
         if cache_key not in self._kernel_cache:
-            self._kernel_cache[cache_key] = self._make_gaussian_kernel_3d(
+            self._kernel_cache[cache_key] = self._make_gaussian_kernel_1d(
                 sigma, fov_mask.device, torch.float32
             )
-        kernel = self._kernel_cache[cache_key]
+        g = self._kernel_cache[cache_key]
+        size = g.numel()
 
         mask_f = fov_mask.float()
-        pad = kernel.shape[-1] // 2
-        # Replicate-pad so FOV edges beyond the volume don't introduce zeros
-        blurred = F.conv3d(
-            F.pad(mask_f, [pad] * 6, mode='replicate'),
-            kernel
-        )
+        pad = size // 2
+        # Replicate-pad so FOV edges beyond the volume don't introduce zeros, then
+        # blur with the separable form of the normalised 3D Gaussian: three 1D passes
+        # (K + K + K taps instead of K^3), identical to the dense 3D kernel up to fp32
+        # rounding.
+        blurred = F.pad(mask_f, [pad] * 6, mode='replicate')
+        b, c = blurred.shape[:2]
+        blurred = blurred.reshape(b * c, 1, *blurred.shape[2:])
+        blurred = F.conv3d(blurred, g.view(1, 1, size, 1, 1))
+        blurred = F.conv3d(blurred, g.view(1, 1, 1, size, 1))
+        blurred = F.conv3d(blurred, g.view(1, 1, 1, 1, size))
+        blurred = blurred.reshape(b, c, *blurred.shape[2:])
         # blurred is in [0, 1]: 0 = fully valid neighbourhood, 1 = fully missing
         blurred = blurred.clamp(0.0, 1.0)
 

@@ -388,9 +388,14 @@ def predict_folder_chunked(
     output_name="mshved_prediction.nii.gz",
     skip_existing=False,
     fail_fast=False,
+    allow_missing_stacks=False,
     **chunk_kwargs,
 ):
-    """Batch sliding-window inference over a directory of subject folders."""
+    """Batch sliding-window inference over a directory of subject folders.
+
+    With ``allow_missing_stacks``, a subject missing some of the requested stacks is
+    reconstructed from those it has (its orientation mask drops the absent ones).
+    """
     stacks_root = Path(input_stacks_root)
     if not stacks_root.is_dir():
         raise ValueError(f"--input_stacks_root is not a directory: {stacks_root}")
@@ -411,8 +416,13 @@ def predict_folder_chunked(
         candidates = [subj_dir / pattern_ax, subj_dir / pattern_cor, subj_dir / pattern_sag]
 
         stack_paths = [None, None, None]
+        subj_mask = list(orientation_mask)
+        if allow_missing_stacks:
+            subj_mask = [int(m == 1 and p.exists()) for m, p in zip(orientation_mask, candidates)]
+            if not any(subj_mask):
+                subj_mask = list(orientation_mask)  # nothing present: report as missing
         missing_required = []
-        for idx, (m, p) in enumerate(zip(orientation_mask, candidates)):
+        for idx, (m, p) in enumerate(zip(subj_mask, candidates)):
             if m == 1:
                 if p.exists():
                     stack_paths[idx] = str(p)
@@ -451,7 +461,7 @@ def predict_folder_chunked(
                 input_stack_paths=stack_paths,
                 fov_mask_paths=fov_mask_paths if has_any else None,
                 target_res=target_res,
-                orientation_mask=orientation_mask,
+                orientation_mask=subj_mask,
                 **chunk_kwargs,
             )
         except Exception as e:
@@ -595,6 +605,16 @@ if __name__ == "__main__":
     parser.add_argument("--output_name", type=str, default="mshved_prediction.nii.gz")
     parser.add_argument("--skip_existing", action="store_true")
     parser.add_argument("--fail_fast", action="store_true")
+    parser.add_argument("--allow_missing_stacks", action="store_true",
+                        help="Folder mode: reconstruct subjects missing some requested "
+                             "stacks from the stacks they have")
+    parser.add_argument("--compile", action="store_true",
+                        help="torch.compile the model (static shapes). The first windows of "
+                             "each new shape compile (~1-2 min), so it pays off over many "
+                             "subjects in one process; needs a C compiler for Triton.")
+    parser.add_argument("--compile_mode", type=str, default="default",
+                        choices=["default", "reduce-overhead", "max-autotune",
+                                 "max-autotune-no-cudagraphs"])
 
     args = parser.parse_args()
 
@@ -632,6 +652,10 @@ if __name__ == "__main__":
         if residual_override is not None:
             model.global_residual = residual_override
             print(f"  global_residual override: {'enabled' if residual_override else 'disabled'}")
+        if args.compile:
+            # In place, so model.fusion etc. stay reachable for the predictor.
+            model.compile(mode=args.compile_mode, dynamic=False)
+            print(f"  torch.compile: mode={args.compile_mode}, static shapes")
         return model, checkpoint
 
     chunk_kwargs = dict(
@@ -673,6 +697,7 @@ if __name__ == "__main__":
             output_name=args.output_name,
             skip_existing=args.skip_existing,
             fail_fast=args.fail_fast,
+            allow_missing_stacks=args.allow_missing_stacks,
             **chunk_kwargs,
         )
         raise SystemExit(0)

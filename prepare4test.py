@@ -221,7 +221,8 @@ def build_union_reference_grid(paths: list, resolution: list, out_path: str,
 def register_to_fixed(reg_target_path: str, moving_path: str,
                       reference_grid_path: str | None = None,
                       transform_type: str = "Rigid",
-                      metric: str = "gc") -> tuple:
+                      metric: str = "gc",
+                      initial_transform=None) -> tuple:
     """Register *moving* to *reg_target* and sample the result onto a chosen grid.
 
     The registration aligns ``moving`` to ``reg_target`` (the content target).
@@ -229,15 +230,25 @@ def register_to_fixed(reg_target_path: str, moving_path: str,
     the registration target's grid — this is what prevents the output from being
     cropped to a small reference's FOV. If ``reference_grid_path`` is None, the
     registration target's grid is used (original behavior).
+
+    ``initial_transform`` is passed to ants.registration; None (default) starts from
+    ANTs' intensity centre-of-mass alignment, ``"identity"`` from the scanner geometry
+    (better for same-session stacks with small, different FOVs).
     """
     fixed = ants.image_read(reg_target_path)
     moving = ants.image_read(moving_path)
 
+    if isinstance(initial_transform, str) and initial_transform.lower() == "identity":
+        tx = ants.new_ants_transform(precision="float", dimension=3,
+                                     transform_type="AffineTransform")
+        initial_transform = [os.path.join(tempfile.mkdtemp(), "identity.mat")]
+        ants.write_transform(tx, initial_transform[0])
     result = ants.registration(
         fixed=fixed,
         moving=moving,
         type_of_transform=transform_type,
         aff_metric=metric,
+        initial_transform=initial_transform,
     )
 
     ref = ants.image_read(reference_grid_path) if reference_grid_path else fixed
@@ -410,6 +421,7 @@ def run_pipeline(
     trim_last: int = 0,
     save_original_res: bool = False,
     verbose: bool = False,
+    initial_transform=None,
 ):
     """Run preprocessing: resample → union grid → register → (trim) → FOV masks."""
     resolution = resolution or [1.0, 1.0, 1.0]
@@ -522,7 +534,8 @@ def run_pipeline(
                 if verbose:
                     print(f"  {Path(path).name} -> target, sampled onto union grid")
                 reg_path, transforms = register_to_fixed(
-                    reg_target, path, union_grid, transform_type, metric
+                    reg_target, path, union_grid, transform_type, metric,
+                    initial_transform=initial_transform,
                 )
                 fwd_transforms[i] = transforms
                 registered.append(reg_path)

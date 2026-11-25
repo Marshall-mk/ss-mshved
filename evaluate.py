@@ -58,7 +58,7 @@ STACK_MASK_CANDIDATES = {
 }
 
 
-def load_nifti_volume(file_path: str) -> np.ndarray:
+def load_nifti_volume(file_path: str, norm: str = "minmax") -> np.ndarray:
     """
     Load and normalize a NIfTI volume.
 
@@ -72,9 +72,38 @@ def load_nifti_volume(file_path: str) -> np.ndarray:
     volume = nii.get_fdata()
 
     # Normalize to [0, 1]
+    if norm == "percentile":
+        lo, hi = np.percentile(volume, [0.5, 99.5])
+        return np.clip((volume - lo) / max(hi - lo, 1e-8), 0.0, 1.0)
     volume = (volume - volume.min()) / (volume.max() - volume.min() + 1e-8)
 
     return volume
+
+
+def otsu_threshold(values: np.ndarray, bins: int = 256) -> float:
+    hist, edges = np.histogram(values, bins=bins)
+    centres = (edges[:-1] + edges[1:]) / 2
+    weight, mean = np.cumsum(hist), np.cumsum(hist * centres)
+    total, total_mean = weight[-1], mean[-1]
+    between = np.zeros(bins)
+    valid = (weight > 0) & (weight < total)
+    w0, w1 = weight[valid], total - weight[valid]
+    between[valid] = w0 * w1 * (mean[valid] / w0 - (total_mean - mean[valid]) / w1) ** 2
+    return float(centres[int(np.argmax(between))])
+
+
+def ols_align(pred_volume: np.ndarray, gt_volume: np.ndarray, mask: Optional[np.ndarray],
+              foreground: bool = False) -> np.ndarray:
+    """Least-squares intensity fit a * pred + b to the reference inside the mask, applied
+    to the whole prediction. With `foreground` the fit uses only voxels where the
+    reference is above its Otsu threshold inside the mask."""
+    m = np.ones(gt_volume.shape, bool) if mask is None else mask
+    if foreground:
+        m = m & (gt_volume > otsu_threshold(gt_volume[m]))
+    x = pred_volume[m].astype(np.float64)
+    design = np.stack([x, np.ones_like(x)], axis=1)
+    (a, b), *_ = np.linalg.lstsq(design, gt_volume[m].astype(np.float64), rcond=None)
+    return (a * pred_volume + b).astype(pred_volume.dtype)
 
 
 def find_subject_pairs(test_dir: str, prediction_name: str, gt_name: str = "HR_groundtruth.nii.gz") -> List[tuple]:
@@ -269,6 +298,7 @@ def compute_masked_metrics(
     use_perceptual: bool = False,
     perceptual_network: str = 'alex',
     is_fake_3d: bool = True,
+    fill_outside: bool = True,
 ) -> Dict[str, float]:
     """Compute metrics inside eval_mask only."""
     valid_voxels = int(eval_mask.sum())
@@ -299,8 +329,11 @@ def compute_masked_metrics(
 
     # SSIM/perceptual are spatial metrics, so compute them on the mask bbox
     # after making outside-mask voxels identical to ground truth.
+    # With fill_outside=False the bbox is scored as is, so a small region inside a
+    # large bbox is not padded with perfect agreement.
     ssim_pred = pred_volume.copy()
-    ssim_pred[~eval_mask] = gt_volume[~eval_mask]
+    if fill_outside:
+        ssim_pred[~eval_mask] = gt_volume[~eval_mask]
     bbox = mask_bounding_box(eval_mask)
     gt_tensor = torch.from_numpy(gt_volume[bbox]).float().unsqueeze(0).unsqueeze(0)
     pred_tensor = torch.from_numpy(ssim_pred[bbox]).float().unsqueeze(0).unsqueeze(0)
@@ -324,6 +357,23 @@ def compute_masked_metrics(
     return metrics
 
 
+def save_evaluated_volumes(save_dir, gt_path, gt_volume, pred_volume, eval_mask):
+    """Write exactly what the metrics see: both normalised volumes, the mask, the
+    prediction as fed to SSIM/LPIPS (outside-mask voxels replaced by the reference)
+    and the absolute error inside the mask. Saved on the reference affine, which is
+    only exact when no center crop was needed."""
+    os.makedirs(save_dir, exist_ok=True)
+    affine = nib.load(gt_path).affine
+    mask = np.ones(gt_volume.shape, bool) if eval_mask is None else eval_mask
+    ssim_pred = pred_volume.copy()
+    ssim_pred[~mask] = gt_volume[~mask]
+    for name, data in (("reference_norm", gt_volume), ("prediction_norm", pred_volume),
+                       ("eval_mask", mask.astype(np.uint8)), ("prediction_ssim_input", ssim_pred),
+                       ("abs_error", np.abs(pred_volume - gt_volume) * mask)):
+        nib.save(nib.Nifti1Image(np.asarray(data, np.float32), affine),
+                 os.path.join(save_dir, f"{name}.nii.gz"))
+
+
 def compute_metrics_for_pair(
     gt_path: str,
     pred_path: str,
@@ -335,6 +385,11 @@ def compute_metrics_for_pair(
     eval_stacks: Optional[Sequence[str]] = None,
     mask_mode: str = "missing",
     mask_threshold: float = 0.5,
+    save_dir: Optional[str] = None,
+    fill_outside: bool = True,
+    norm: str = "minmax",
+    ols: bool = False,
+    ols_foreground: bool = False,
 ) -> Dict[str, float]:
     """
     Compute all metrics for a prediction-ground truth pair.
@@ -351,8 +406,8 @@ def compute_metrics_for_pair(
         Dictionary of metric values
     """
     # Load volumes
-    gt_volume = load_nifti_volume(gt_path)
-    pred_volume = load_nifti_volume(pred_path)
+    gt_volume = load_nifti_volume(gt_path, norm)
+    pred_volume = load_nifti_volume(pred_path, norm)
     eval_mask = load_eval_mask(
         subject_dir=os.path.dirname(gt_path),
         mask_names=mask_names,
@@ -380,6 +435,12 @@ def compute_metrics_for_pair(
             eval_mask = cropped[2].astype(bool)
         logging.info(f"Cropped to shape: {gt_volume.shape}")
 
+    if ols:
+        pred_volume = ols_align(pred_volume, gt_volume, eval_mask, ols_foreground)
+
+    if save_dir is not None:
+        save_evaluated_volumes(save_dir, gt_path, gt_volume, pred_volume, eval_mask)
+
     if eval_mask is not None:
         return compute_masked_metrics(
             pred_volume=pred_volume,
@@ -388,6 +449,7 @@ def compute_metrics_for_pair(
             use_perceptual=use_perceptual,
             perceptual_network=perceptual_network,
             is_fake_3d=is_fake_3d,
+            fill_outside=fill_outside,
         )
 
     # Convert to tensors
@@ -601,6 +663,18 @@ Examples:
                         help='Mask encoding: missing means 1=missing/0=valid; valid means 1=valid/0=missing')
     parser.add_argument('--mask_threshold', type=float, default=0.5,
                         help='Threshold used to binarize mask values')
+    parser.add_argument('--norm', type=str, default='minmax', choices=['minmax', 'percentile'],
+                        help='Intensity normalisation of both volumes (percentile: 0.5/99.5, clipped)')
+    parser.add_argument('--ols', action='store_true',
+                        help='Fit the prediction to the reference (a * pred + b, least squares '
+                             'inside the evaluation mask) before computing metrics')
+    parser.add_argument('--ols_foreground', action='store_true',
+                        help='Fit the OLS on Otsu foreground voxels of the reference only')
+    parser.add_argument('--no_fill_outside', action='store_true',
+                        help='Masked SSIM/LPIPS: score the mask bounding box as is instead of '
+                             'replacing outside-mask prediction voxels with the reference')
+    parser.add_argument('--save_dir', type=str, default=None,
+                        help='Optional: write the evaluated volumes per subject to SAVE_DIR/<subject>/')
 
     # Perceptual loss arguments
     parser.add_argument('--use_perceptual', action='store_true',
@@ -674,6 +748,11 @@ def main():
                 eval_stacks=args.eval_stacks,
                 mask_mode=args.mask_mode,
                 mask_threshold=args.mask_threshold,
+                save_dir=os.path.join(args.save_dir, subject_id) if args.save_dir else None,
+                fill_outside=not args.no_fill_outside,
+                norm=args.norm,
+                ols=args.ols,
+                ols_foreground=args.ols_foreground,
             )
 
             volume_results.append(metrics)
@@ -720,6 +799,10 @@ def main():
             'eval_stacks': args.eval_stacks,
             'mask_mode': args.mask_mode,
             'mask_threshold': args.mask_threshold,
+            'fill_outside': not args.no_fill_outside,
+            'norm': args.norm,
+            'ols': args.ols,
+            'ols_foreground': args.ols_foreground,
         }
         save_json_results(
             volume_results=volume_results,

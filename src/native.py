@@ -64,6 +64,34 @@ def _isotropic_target(reference: "nib.Nifti1Image", output_shape, spacing: float
     return affine.astype(np.float32)
 
 
+def coarsen_stack(image: "nib.Nifti1Image", min_mm: float) -> "nib.Nifti1Image":
+    """``image`` resampled so no axis is finer than ``min_mm``; coarser axes are kept.
+
+    A reconstruction on a ``min_mm`` grid cannot hold finer detail, so an SSL target
+    finer than that is unreachable and the forward model's residual-PSF subtraction
+    clamps to zero on those axes. The field of view is kept (the first voxel centre
+    moves by half the change in voxel size) and the stack is Gaussian-filtered first so
+    the coarser grid does not alias -- the same as utils/acquisition_metrics.py
+    --inplane_mm, but applied to every axis so near-isotropic 3D stacks are covered too.
+    """
+    from nibabel import processing as nibproc
+    from scipy.ndimage import gaussian_filter
+    zooms = np.asarray(image.header.get_zooms()[:3], float)
+    new = np.maximum(zooms, float(min_mm))
+    if np.allclose(new, zooms):
+        return image
+    ratio = new / zooms
+    shape = np.maximum(np.round(np.asarray(image.shape[:3]) / ratio), 1).astype(int)
+    affine = np.asarray(image.affine, float).copy()
+    affine[:3, 3] = affine[:3, :3] @ ((ratio - 1) / 2) + affine[:3, 3]
+    affine[:3, :3] = affine[:3, :3] * ratio[None, :]
+    sigma = np.sqrt(np.maximum(ratio ** 2 - 1, 0)) / 2.3548
+    data = gaussian_filter(np.asarray(image.get_fdata(), np.float32), sigma)
+    out = nibproc.resample_from_to(nib.Nifti1Image(data, image.affine),
+                                   (tuple(int(v) for v in shape), affine), order=1, cval=0.0)
+    return nib.Nifti1Image(np.asarray(out.dataobj, np.float32), affine)
+
+
 def _is_reusable_grid(image: "nib.Nifti1Image", output_shape, tol: float = 1.05) -> bool:
     """True if ``image``'s own grid can serve as the reconstruction target grid."""
     zooms = np.linalg.norm(np.asarray(image.affine, dtype=np.float64)[:3, :3], axis=0)
@@ -95,8 +123,10 @@ class SubjectDataset(Dataset):
     """Registered single-contrast subjects with optional ``hr.nii.gz`` targets."""
 
     def __init__(self, root: str, output_shape=(128, 128, 128), require_hr=False,
-                 spacing: float = 1.0, jitter_mm: float = 0.0):
+                 spacing: float = 1.0, jitter_mm: float = 0.0, ssl_target_mm=None):
         self.cases = discover_subject_dirs(root)
+        # if set, the native SSL targets are coarsened to no finer than this (mm)
+        self.ssl_target_mm = ssl_target_mm
         self.output_shape = tuple(int(v) for v in output_shape)
         self.require_hr = require_hr
         self.spacing = float(spacing)
@@ -165,8 +195,21 @@ class SubjectDataset(Dataset):
             native_affine.append(source_affine)
             native_shape.append([int(v) for v in image.shape[:3]])
             all_values.append(value[fov < 0.5].flatten())
-            metadata.append(_metadata(path, target_affine,
-                                      acquisition.get(path.stem, acquisition.get(orientation))))
+            meta = _metadata(path, target_affine,
+                             acquisition.get(path.stem, acquisition.get(orientation)))
+            if self.ssl_target_mm:
+                coarse = coarsen_stack(image, self.ssl_target_mm)
+                if coarse is not image:
+                    native[-1] = torch.from_numpy(np.asarray(coarse.dataobj, np.float32)).unsqueeze(0)
+                    native_affine[-1] = torch.as_tensor(coarse.affine, dtype=torch.float32)
+                    native_shape[-1] = [int(v) for v in coarse.shape[:3]]
+                    # the filtered target's resolution is the coarser spacing, which is
+                    # also what the forward model must blur to
+                    meta["acquisition_spacing"] = np.maximum(
+                        meta["acquisition_spacing"], self.ssl_target_mm).tolist()
+                    meta["source_affine"] = np.asarray(coarse.affine, np.float32).tolist()
+                    meta["source_shape"] = native_shape[-1]
+            metadata.append(meta)
 
         finite = torch.cat([v for v in all_values if v.numel()])
         low, high = torch.quantile(finite, torch.tensor([0.005, 0.995])).tolist()
