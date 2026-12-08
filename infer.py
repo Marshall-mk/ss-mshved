@@ -256,8 +256,12 @@ def predict_single_volume_chunked(
     profile=True,
     profile_windows=False,
     output_scale="unit",
+    zero_outside_fov=True,
 ):
-    """Sliding-window MS-HVED inference for a single set of orthogonal stacks."""
+    """Sliding-window MS-HVED inference for a single set of orthogonal stacks.
+
+    zero_outside_fov=False keeps the network output everywhere (full volume), including
+    voxels no stack observed; the FOV masks still drive the (smoothed) fusion."""
     num_orientations = getattr(model, "num_orientations", 3)
     profiler = MemoryProfiler(device, enabled=profile, per_window=profile_windows)
 
@@ -340,7 +344,7 @@ def predict_single_volume_chunked(
 
                 sr_np = sr.squeeze().cpu().numpy().astype(np.float32)
                 sr_np = np.clip(sr_np, 0, 1)
-                if fov_full is not None:
+                if fov_full is not None and zero_outside_fov:
                     # Zero voxels that no stack observed.
                     missing = None
                     for m in fov_full:
@@ -589,6 +593,8 @@ if __name__ == "__main__":
     fov_group.add_argument("--use_fov_masks", action="store_true",
                            help="Force FOV masks on, overriding the checkpoint")
     parser.add_argument("--no_smooth_fov", action="store_true")
+    parser.add_argument("--full_volume", action="store_true",
+                        help="keep the prediction outside every stack's FOV (no zeroing)")
     parser.add_argument("--fov_transition_width", type=float, default=None)
     parser.add_argument("--global_residual", action="store_true")
     parser.add_argument("--no_global_residual", action="store_true")
@@ -670,6 +676,7 @@ if __name__ == "__main__":
         profile=not args.no_profile,
         profile_windows=args.profile_windows,
         output_scale=args.output_scale,
+        zero_outside_fov=not args.full_volume,
     )
 
     # ---- Folder mode ----
