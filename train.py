@@ -76,6 +76,19 @@ def build_model_config(
     return config
 
 
+def acquisition_kwargs_from_args(args) -> dict:
+    """Acquisition-model options of HRLRDataGenerator from the command line."""
+    return dict(
+        slice_spacing_mode=args.slice_spacing_mode,
+        slice_thickness_range=args.slice_thickness_range,
+        slice_spacing_range=args.slice_spacing_range,
+        allow_slice_overlap=args.allow_slice_overlap,
+        slice_sampling=args.slice_sampling,
+        slice_psf=args.slice_psf,
+        source_psf_fwhm_mm=args.source_psf_fwhm_mm,
+    )
+
+
 def train_mshved_model(
     # Data sources and outputs
     hr_image_paths: List[str],
@@ -117,6 +130,7 @@ def train_mshved_model(
     enable_obliqueness: bool = False,
     prob_obliqueness: float = 0.5,
     obliqueness_range: float = 15.0,
+    acquisition_kwargs: dict = None,
 
     # Data loading
     num_workers: int = None,
@@ -204,6 +218,8 @@ def train_mshved_model(
         enable_obliqueness: Whether to enable obliqueness augmentation
         prob_obliqueness: Probability of applying obliqueness augmentation
         obliqueness_range: Maximum angle in degrees for obliqueness augmentation
+        acquisition_kwargs: Slice spacing / sampling / PSF options for HRLRDataGenerator
+            (see acquisition_kwargs_from_args); None keeps the original simulator
 
         Data loading:
         num_workers: Number of data loading workers
@@ -324,6 +340,7 @@ def train_mshved_model(
         enable_obliqueness=enable_obliqueness,
         prob_obliqueness=prob_obliqueness,
         obliqueness_range=obliqueness_range,
+        **(acquisition_kwargs or {}),
     )
 
     # Create dataset
@@ -1250,6 +1267,31 @@ if __name__ == "__main__":
     parser.add_argument("--obliqueness_range", type=float, default=15.0,
                         help="Maximum rotation angle in degrees per axis for obliqueness")
 
+    # Acquisition model of the synthetic stacks (defaults reproduce the original simulator)
+    parser.add_argument("--slice_spacing_mode", choices=["tied", "independent"], default="tied",
+                        help="tied: slice spacing = thickness (original sampling). independent: "
+                             "spacing (centre to centre) and thickness drawn from their own ranges")
+    parser.add_argument("--slice_thickness_range", type=float, nargs=2, default=None,
+                        metavar=("MIN", "MAX"),
+                        help="Slice thickness range in mm for independent spacing (equal "
+                             "endpoints = fixed). Default: [min(min_resolution), max(max_res_aniso)]")
+    parser.add_argument("--slice_spacing_range", type=float, nargs=2, default=None,
+                        metavar=("MIN", "MAX"),
+                        help="Slice spacing range in mm for independent spacing (equal endpoints "
+                             "= fixed); raised to at least the thickness unless --allow_slice_overlap")
+    parser.add_argument("--allow_slice_overlap", action="store_true",
+                        help="Allow spacing < thickness (overlapping slices) in independent mode")
+    parser.add_argument("--slice_sampling", choices=["legacy_fft", "physical"], default="legacy_fft",
+                        help="legacy_fft: through-plane k-space crop. physical: blur in the stack's "
+                             "frame, then sample at the physical slice centres")
+    parser.add_argument("--slice_psf", choices=["legacy_trapezoid", "residual_gaussian"],
+                        default="legacy_trapezoid",
+                        help="legacy_trapezoid: trapezoid of the target thickness. residual_gaussian: "
+                             "Gaussian with sigma_add = sqrt(sigma_target^2 - sigma_source^2)")
+    parser.add_argument("--source_psf_fwhm_mm", type=float, default=None,
+                        help="Through-plane PSF FWHM (mm) of the HR source; required for "
+                             "--slice_psf residual_gaussian (not taken from the voxel spacing)")
+
     # FOV fusion parameters
     parser.add_argument("--smooth_fov", action="store_true", default=True,
                         help="Smooth FOV mask boundaries with Gaussian kernel (default: True)")
@@ -1348,6 +1390,7 @@ if __name__ == "__main__":
             min_orientations=args.min_orientations, drop_orientations=args.drop_orientations,
             upsample_mode=args.upsample_mode, enable_obliqueness=args.enable_obliqueness,
             prob_obliqueness=args.prob_obliqueness, obliqueness_range=args.obliqueness_range,
+            **acquisition_kwargs_from_args(args),
         )
         train_subject_model(
             mode=args.mode, labelled_dir=args.labelled_subject_dir, model_dir=args.model_dir,
@@ -1474,6 +1517,7 @@ if __name__ == "__main__":
         enable_obliqueness=args.enable_obliqueness,
         prob_obliqueness=args.prob_obliqueness,
         obliqueness_range=args.obliqueness_range,
+        acquisition_kwargs=acquisition_kwargs_from_args(args),
 
         # Data loading
         num_workers=args.num_workers,

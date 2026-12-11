@@ -93,6 +93,45 @@ python train.py --mode supervised \
   --fov_augmentation_prob 1.0 --mixed_precision bf16
 ```
 
+#### Acquisition model of the simulated stacks
+
+Three independent options control how the synthetic LR stacks are simulated:
+
+| Flag | Default | Alternative |
+|------|---------|-------------|
+| `--slice_spacing_mode` | `tied`: centre-to-centre spacing = slice thickness | `independent`: spacing from `--slice_spacing_range MIN MAX`, thickness from `--slice_thickness_range MIN MAX` (mm). Equal endpoints fix the value. Spacing ≥ thickness unless `--allow_slice_overlap` |
+| `--slice_sampling` | `legacy_fft`: through-plane k-space crop | `physical`: blur in the stack's (possibly oblique) acquisition frame, then sample at the physical slice centres. The native stack, its resampling to the network grid and the FOV mask share one LR affine |
+| `--slice_psf` | `legacy_trapezoid`: trapezoid of FWHM = thickness | `residual_gaussian`: Gaussian with σ_add = √max(σ_target² − σ_source², 0), where the target FWHM is the thickness and the source FWHM is `--source_psf_fwhm_mm` (required) |
+
+The thickness sets the slice profile, and the spacing sets the slice centres and the LR affine. The in-plane PSF is unchanged in all modes. The spacing and thickness actually sampled are recorded per stack in `HRLRDataGenerator.last_geometry`.
+
+Legacy simulator (same as omitting the flags):
+
+```bash
+python train.py --mode supervised \
+  --csv_file ixi_data.csv --base_dir /path/to/IXI --mri_classes T1 T2 \
+  --model_dir ./runs/supervised_legacy_sim \
+  --output_shape 128 128 64 --epochs 300 --batch_size 1 --learning_rate 2e-4 \
+  --is_fake_3d --use_perceptual --use_ssim --enable_obliqueness \
+  --fov_augmentation_prob 1.0 --mixed_precision bf16 \
+  --slice_spacing_mode tied --slice_sampling legacy_fft --slice_psf legacy_trapezoid
+```
+
+Physical sampling with independent spacing, still with the trapezoid profile (here 4 mm thick slices every 5 mm):
+
+```bash
+python train.py --mode supervised \
+  --csv_file ixi_data.csv --base_dir /path/to/IXI --mri_classes T1 T2 \
+  --model_dir ./runs/supervised_physical_sim \
+  --output_shape 128 128 64 --epochs 300 --batch_size 1 --learning_rate 2e-4 \
+  --is_fake_3d --use_perceptual --use_ssim --enable_obliqueness \
+  --fov_augmentation_prob 1.0 --mixed_precision bf16 \
+  --slice_spacing_mode independent --slice_thickness_range 4 4 --slice_spacing_range 5 5 \
+  --slice_sampling physical --slice_psf legacy_trapezoid
+```
+
+Use ranges (e.g. `--slice_thickness_range 2 6 --slice_spacing_range 2 8`) to randomise the pair. Add `--slice_psf residual_gaussian --source_psf_fwhm_mm <FWHM>` for the residual Gaussian PSF.
+
 ### Semi-supervised fine-tuning
 
 Start from a supervised checkpoint and add the self-supervised losses on real stacks:

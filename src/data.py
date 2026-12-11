@@ -27,6 +27,94 @@ from monai.transforms import (
 )
 
 
+# --- Acquisition-model options (defaults reproduce the original simulator) ---
+SLICE_SPACING_MODES = ("tied", "independent")
+SLICE_SAMPLING_MODES = ("legacy_fft", "physical")
+SLICE_PSF_MODES = ("legacy_trapezoid", "residual_gaussian")
+FWHM_PER_SIGMA = 2.0 * math.sqrt(2.0 * math.log(2.0))   # 2.3548
+# Through-plane axis of each stack in RAS: axial -> S (2), coronal -> A (1), sagittal -> R (0)
+STACK_SLICE_AXIS = (2, 1, 0)
+
+
+def convolve_axis(img: torch.Tensor, kernel: torch.Tensor, axis: int) -> torch.Tensor:
+    """Zero-padded 1D convolution of a (C, D, H, W) volume along spatial ``axis``."""
+    moved = img.movedim(axis + 1, -1)
+    shape = moved.shape
+    flat = moved.reshape(-1, 1, shape[-1])
+    out = F.conv1d(flat, kernel.view(1, 1, -1).to(flat), padding=kernel.numel() // 2)
+    return out.view(shape).movedim(-1, axis + 1)
+
+
+def sample_slices(
+    img: torch.Tensor,
+    frame_affine: torch.Tensor,
+    axis: int,
+    spacing_mm: float,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Point-sample a (blurred) volume at physical slice centres along ``axis``.
+
+    Slices are ``spacing_mm`` apart (centre to centre), centred on the working grid and
+    kept inside it. The working grid (``frame_affine``) is the stack's acquisition frame,
+    so oblique stacks are sampled along their own slice normal. In-plane positions are
+    the grid's own, so only the slice axis is interpolated (linearly).
+
+    Returns:
+        (native LR volume, its 4x4 affine)
+    """
+    size = img.shape[axis + 1]
+    voxel_mm = float(torch.linalg.norm(frame_affine[:3, axis]))
+    step = spacing_mm / voxel_mm                    # slice step in working-grid voxels
+    count = int(math.floor((size - 1) / step + 1e-6)) + 1
+    first = (size - 1) / 2.0 - (count - 1) * step / 2.0
+    lr_affine = frame_affine.clone()
+    lr_affine[:3, 3] = frame_affine[:3, 3] + frame_affine[:3, axis] * first
+    lr_affine[:3, axis] = frame_affine[:3, axis] * step
+    lr_shape = list(img.shape[1:])
+    lr_shape[axis] = count
+    native = affine_resample_3d(img, frame_affine, lr_affine, tuple(lr_shape), mode="bilinear")
+    return native, lr_affine
+
+
+def fft_crop_slices(
+    img: torch.Tensor,
+    frame_affine: torch.Tensor,
+    axis: int,
+    factor: float,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Legacy through-plane down-sampling by k-space cropping along ``axis``.
+
+    FFT cropping samples working-grid index n = m * hr_size / lr_size along the slice
+    axis, starting at n = 0, which gives the returned LR affine.
+
+    Returns:
+        (native LR volume, its 4x4 affine)
+    """
+    original_shape = img.shape
+    spatial_axis = axis + 1
+    new_size = int(round(original_shape[spatial_axis] / factor))
+
+    fft_volume = torch.fft.fftn(img, dim=(1, 2, 3))
+    fft_volume = torch.fft.fftshift(fft_volume, dim=(1, 2, 3))
+
+    center_idx = original_shape[spatial_axis] // 2
+    crop_start = center_idx - new_size // 2
+    crop_end = crop_start + new_size
+
+    if axis == 0:
+        cropped_fft = fft_volume[:, crop_start:crop_end, :, :]
+    elif axis == 1:
+        cropped_fft = fft_volume[:, :, crop_start:crop_end, :]
+    else:
+        cropped_fft = fft_volume[:, :, :, crop_start:crop_end]
+
+    cropped_fft = torch.fft.ifftshift(cropped_fft, dim=(1, 2, 3))
+    scale_factor = new_size / original_shape[spatial_axis]
+    img = torch.real(torch.fft.ifftn(cropped_fft, dim=(1, 2, 3))) * scale_factor
+    lr_affine = frame_affine.clone()
+    lr_affine[:3, axis] *= original_shape[spatial_axis] / new_size
+    return img, lr_affine
+
+
 class SliceProfilePhysics(nn.Module):
     """
     Simulates the physical blurring caused by the MRI scanner's slice selection profile and in-plane sampling.
@@ -53,16 +141,48 @@ class SliceProfilePhysics(nn.Module):
             (transition region). Represents the imperfect sharp cutoff of the RF pulse.
     """
     
-    def __init__(self, profile_type='trapezoid', edge_width=0.1):
+    def __init__(self, profile_type='trapezoid', edge_width=0.1,
+                 slice_psf='legacy_trapezoid', source_psf_fwhm_mm=None):
         """
         Args:
             profile_type: 'gaussian', 'boxcar' (ideal), or 'trapezoid' (realistic).
             edge_width: For trapezoid, how much of the slice is the "slope" (0.0-0.5).
                         0.1 means 10% on left and 10% on right are fading out.
+            slice_psf: Slice-axis PSF when the slice axis is passed explicitly.
+                'legacy_trapezoid' uses ``profile_type`` at the target thickness.
+                'residual_gaussian' adds only the Gaussian blur missing between the
+                source PSF and a Gaussian of FWHM = target thickness.
+            source_psf_fwhm_mm: Through-plane PSF FWHM of the HR source in mm
+                (required for 'residual_gaussian'; not the HR voxel spacing).
         """
         super().__init__()
+        if slice_psf not in SLICE_PSF_MODES:
+            raise ValueError(f"slice_psf must be one of {SLICE_PSF_MODES}, got {slice_psf!r}")
+        if slice_psf == 'residual_gaussian':
+            if source_psf_fwhm_mm is None or not source_psf_fwhm_mm >= 0:
+                raise ValueError("slice_psf='residual_gaussian' needs source_psf_fwhm_mm >= 0 "
+                                 "(the HR source's through-plane PSF FWHM in mm)")
         self.profile_type = profile_type
         self.edge_width = edge_width
+        self.slice_psf = slice_psf
+        self.source_psf_fwhm_mm = source_psf_fwhm_mm
+
+    def residual_sigma_mm(self, thickness_mm):
+        """Added Gaussian sigma (mm) taking a source PSF of FWHM ``source_psf_fwhm_mm`` to a
+        Gaussian of FWHM ``thickness_mm``: sqrt(max(sigma_target^2 - sigma_source^2, 0))."""
+        sigma_target = float(thickness_mm) / FWHM_PER_SIGMA
+        sigma_source = float(self.source_psf_fwhm_mm) / FWHM_PER_SIGMA
+        return math.sqrt(max(sigma_target ** 2 - sigma_source ** 2, 0.0))
+
+    @staticmethod
+    def gaussian_kernel(sigma_vox, device):
+        """Normalised Gaussian (support +-4 sigma) in grid units; None for sigma 0 (identity)."""
+        if sigma_vox <= 0:
+            return None
+        half = max(1, int(math.ceil(4.0 * sigma_vox)))
+        grid = torch.arange(-half, half + 1, device=device, dtype=torch.float32)
+        kernel = torch.exp(-0.5 * (grid / sigma_vox) ** 2)
+        return kernel / kernel.sum()
 
     def get_slice_kernel(self, thickness_mm, current_res_mm, device):
         """
@@ -123,7 +243,15 @@ class SliceProfilePhysics(nn.Module):
         # Energy conservation (area under curve must be 1)
         return kernel / kernel.sum()
 
-    def forward(self, img, resolution, thickness):
+    @staticmethod
+    def in_plane_kernel(device):
+        """Fixed in-plane Gaussian PSF (sigma ~0.42 voxel, T2* decay)."""
+        sigma = 0.42
+        k_grid = torch.arange(5, device=device) - 5 // 2
+        kernel = torch.exp(-0.5 * (k_grid / sigma) ** 2)
+        return kernel / kernel.sum()
+
+    def forward(self, img, resolution, thickness, slice_axis=None):
         """
         Applies the physics-based blurring to the input volume.
 
@@ -135,7 +263,27 @@ class SliceProfilePhysics(nn.Module):
             img (torch.Tensor): Input image tensor (C, D, H, W).
             resolution (torch.Tensor): Current voxel size of the input [res_D, res_H, res_W].
             thickness (torch.Tensor): Target slice thickness to simulate [thick_D, thick_H, thick_W].
+            slice_axis (int, optional): Known slice axis of the stack. ``None`` keeps the
+                legacy behaviour (axis inferred from thickness / resolution).
         """
+        if slice_axis is None:
+            return self._legacy_forward(img, resolution, thickness)
+        device = img.device
+        for i in range(3):
+            if i != slice_axis:
+                kernel = self.in_plane_kernel(device)        # unchanged in-plane PSF
+            elif self.slice_psf == 'residual_gaussian':
+                sigma_vox = self.residual_sigma_mm(thickness[i]) / float(resolution[i])
+                kernel = self.gaussian_kernel(sigma_vox, device)   # None = identity
+            elif float(thickness[i] / resolution[i]) > 1.1:
+                kernel = self.get_slice_kernel(thickness[i], resolution[i], device)
+            else:
+                kernel = self.in_plane_kernel(device)        # as legacy for thin slices
+            if kernel is not None:
+                img = convolve_axis(img, kernel, i)
+        return img
+
+    def _legacy_forward(self, img, resolution, thickness):
         device = img.device
 
         # Identify the slice dimension (the one with largest thickness/resolution ratio)
@@ -898,8 +1046,16 @@ class MRIArtifactSimulator(torch.nn.Module):
         enable_obliqueness: bool = False,
         prob_obliqueness: float = 0.5,
         obliqueness_range: float = 15.0,
+        slice_sampling: str = "legacy_fft",
+        slice_psf: str = "legacy_trapezoid",
+        source_psf_fwhm_mm: Optional[float] = None,
     ):
         super().__init__()
+        if slice_sampling not in SLICE_SAMPLING_MODES:
+            raise ValueError(f"slice_sampling must be one of {SLICE_SAMPLING_MODES}, "
+                             f"got {slice_sampling!r}")
+        self.slice_sampling = slice_sampling
+        self.slice_psf = slice_psf
         self.volume_res = torch.tensor(volume_res, dtype=torch.float32)
         self.target_res = torch.tensor(target_res, dtype=torch.float32)
         self.output_shape = output_shape
@@ -915,7 +1071,26 @@ class MRIArtifactSimulator(torch.nn.Module):
         self.enable_obliqueness = enable_obliqueness
         self.prob_obliqueness = prob_obliqueness
         self.obliqueness_range = obliqueness_range
-        self.physics_engine = SliceProfilePhysics(profile_type='trapezoid', edge_width=0.1)
+        self.physics_engine = SliceProfilePhysics(profile_type='trapezoid', edge_width=0.1,
+                                                  slice_psf=slice_psf,
+                                                  source_psf_fwhm_mm=source_psf_fwhm_mm)
+
+    def _acquisition_record(self, lr_affine, axis, thickness, count):
+        """Simulation metadata: the spacing actually sampled (from the LR affine, so the
+        legacy FFT's rounding shows) and the slice-profile width, recorded separately."""
+        record = {
+            "slice_axis": axis,
+            "slice_sampling": self.slice_sampling,
+            "slice_psf": self.slice_psf,
+            "num_slices": int(count),
+            "sampled_spacing_mm": float(torch.linalg.norm(lr_affine[:3, axis])),
+            "slice_thickness_mm": float(thickness[axis]),
+        }
+        if self.slice_psf == "residual_gaussian":
+            engine = self.physics_engine
+            record["source_psf_fwhm_mm"] = float(engine.source_psf_fwhm_mm)
+            record["added_sigma_mm"] = engine.residual_sigma_mm(thickness[axis])
+        return record
 
     def forward(
         self,
@@ -932,6 +1107,7 @@ class MRIArtifactSimulator(torch.nn.Module):
         fov_drop_decision: Optional[torch.Tensor] = None,
         fov_keep_fraction: Optional[torch.Tensor] = None,
         fov_force_both_sides: bool = True,
+        slice_axis: Optional[int] = None,
     ) -> torch.Tensor:
         """
         Apply MRI artifact simulation.
@@ -949,6 +1125,11 @@ class MRIArtifactSimulator(torch.nn.Module):
             fov_drop_decision: Per-batch bool (B,) — True to apply FOV drop.
             fov_keep_fraction: Per-batch float (B,) — fraction of slices to keep.
             fov_force_both_sides: Drop from both ends of the through-plane axis.
+            slice_axis: Known slice axis of this stack (0, 1 or 2). ``None`` keeps the
+                legacy behaviour (axis inferred as the coarsest one). Required, together
+                with ``thickness``, for physical sampling or the residual Gaussian PSF.
+                ``acquisition_res`` along it is the slice spacing (centre to centre) and
+                ``thickness`` the slice-profile width.
 
         Returns:
             Tuple of (simulated_lr, fov_masks) where fov_masks (B, 1, D, H, W) marks
@@ -963,6 +1144,13 @@ class MRIArtifactSimulator(torch.nn.Module):
         # Per batch element, how the true LR stack was sampled from the HR grid (None if
         # it was not downsampled); read by utils/create_ssl_subjects.py.
         self.last_geometry = []
+        legacy = slice_axis is None
+        if legacy and (self.slice_sampling != "legacy_fft"
+                       or self.slice_psf != "legacy_trapezoid"):
+            raise ValueError("physical sampling / residual PSF need an explicit slice_axis")
+        if not legacy and thickness is None:
+            raise ValueError("pass thickness explicitly with slice_axis (spacing is not "
+                             "substituted for it)")
 
         for b in range(batch_size):
             img = image[b]  # (C, D, H, W)
@@ -989,7 +1177,10 @@ class MRIArtifactSimulator(torch.nn.Module):
             )
             frame_affine = hr_affine
             frame_support = None
-            downsampled = bool(((acq_res / vol_res).max() > 1.1).item())
+            if legacy:
+                downsampled = bool(((acq_res / vol_res).max() > 1.1).item())
+            else:
+                downsampled = float(acq_res[slice_axis] / vol_res[slice_axis]) > 1.1
             if (
                 self.enable_obliqueness
                 and downsampled
@@ -1022,7 +1213,8 @@ class MRIArtifactSimulator(torch.nn.Module):
             img = self.physics_engine(
                 img,
                 resolution=self.volume_res.to(device), # Current HR resolution
-                thickness=thk # Target slice thickness
+                thickness=thk, # Target slice thickness
+                slice_axis=slice_axis,
             )
 
             # --- STEP 2: K-Space Artifacts (Motion / Spike) ---
@@ -1062,39 +1254,25 @@ class MRIArtifactSimulator(torch.nn.Module):
 
             # --- STEP 4: Resolution Reduction (FFT Downsample) ---
             factors = acq_res / self.volume_res.to(device)
-            downsample_axis = torch.argmax(factors).item()
+            downsample_axis = torch.argmax(factors).item() if legacy else slice_axis
             factor = factors[downsample_axis].item()
 
             true_lr_img = None
             if factor > 1.1:
-                # Downsample via FFT cropping (simulates acquisition matrix limit)
-                original_shape = img.shape
-                spatial_axis = downsample_axis + 1
-                new_size = int(round(original_shape[spatial_axis] / factor))
-
-                fft_volume = torch.fft.fftn(img, dim=(1, 2, 3))
-                fft_volume = torch.fft.fftshift(fft_volume, dim=(1, 2, 3))
-
-                center_idx = original_shape[spatial_axis] // 2
-                crop_start = center_idx - new_size // 2
-                crop_end = crop_start + new_size
-
-                if downsample_axis == 0:
-                    cropped_fft = fft_volume[:, crop_start:crop_end, :, :]
-                elif downsample_axis == 1:
-                    cropped_fft = fft_volume[:, :, crop_start:crop_end, :]
+                if self.slice_sampling == "physical":
+                    # Sample the blurred acquisition-frame volume at the slice centres;
+                    # the same LR affine drives the native output, the resampling back
+                    # to the network grid and the FOV mask.
+                    img, lr_affine = sample_slices(img, frame_affine, downsample_axis,
+                                                   float(acq_res[downsample_axis]))
                 else:
-                    cropped_fft = fft_volume[:, :, :, crop_start:crop_end]
-
-                cropped_fft = torch.fft.ifftshift(cropped_fft, dim=(1, 2, 3))
-                scale_factor = new_size / original_shape[spatial_axis]
-                img = torch.real(torch.fft.ifftn(cropped_fft, dim=(1, 2, 3))) * scale_factor
-                # FFT cropping samples working-grid index n = m * hr_size / lr_size along
-                # the slice axis, starting at n = 0: the true LR affine.
-                lr_affine = frame_affine.clone()
-                lr_affine[:3, downsample_axis] *= original_shape[spatial_axis] / new_size
+                    img, lr_affine = fft_crop_slices(img, frame_affine, downsample_axis,
+                                                     factor)
                 geometry = {"axis": downsample_axis, "affine": lr_affine.cpu(),
                             "hr_affine": hr_affine.cpu(), "oblique": frame_support is not None}
+                if not legacy:
+                    geometry.update(self._acquisition_record(lr_affine, downsample_axis,
+                                                             thk, img.shape[downsample_axis + 1]))
 
                 support_mask = torch.ones(1, *img.shape[1:], device=device)
 
@@ -1133,7 +1311,7 @@ class MRIArtifactSimulator(torch.nn.Module):
                 else:
                     target_shape = original_input_shape
 
-                if self.enable_obliqueness:
+                if self.enable_obliqueness or self.slice_sampling == "physical":
                     # --- Affine-based resampling path ---
                     if frame_support is not None:
                         # Rotated-grid voxels outside the HR volume carry no signal.
@@ -1275,6 +1453,14 @@ class HRLRDataGenerator:
         enable_obliqueness: bool = False,
         prob_obliqueness: float = 0.5,
         obliqueness_range: float = 15.0,
+        # Acquisition model (defaults reproduce the original simulator)
+        slice_spacing_mode: str = "tied",
+        slice_thickness_range: Optional[List[float]] = None,
+        slice_spacing_range: Optional[List[float]] = None,
+        allow_slice_overlap: bool = False,
+        slice_sampling: str = "legacy_fft",
+        slice_psf: str = "legacy_trapezoid",
+        source_psf_fwhm_mm: Optional[float] = None,
     ):
         self.atlas_res = atlas_res
         self.target_res = target_res
@@ -1300,6 +1486,31 @@ class HRLRDataGenerator:
                 raise ValueError("Cannot drop all orientations. Must keep at least one.")
             if any(idx not in [0, 1, 2] for idx in self.drop_orientations):
                 raise ValueError("drop_orientations must contain indices 0, 1, or 2")
+
+        # Slice spacing (centre to centre) vs thickness (slice-profile width)
+        if slice_spacing_mode not in SLICE_SPACING_MODES:
+            raise ValueError(f"slice_spacing_mode must be one of {SLICE_SPACING_MODES}, "
+                             f"got {slice_spacing_mode!r}")
+        self.slice_spacing_mode = slice_spacing_mode
+        self.allow_slice_overlap = allow_slice_overlap
+        if slice_spacing_mode == "independent":
+            default = [min(min_resolution), max(max_res_aniso)]
+            self.slice_thickness_range = self._check_range(
+                slice_thickness_range or default, "slice_thickness_range")
+            self.slice_spacing_range = self._check_range(
+                slice_spacing_range or default, "slice_spacing_range")
+            if not allow_slice_overlap and self.slice_spacing_range[1] < self.slice_thickness_range[1]:
+                raise ValueError(
+                    "non-overlapping slices need max spacing >= max thickness "
+                    f"(spacing {self.slice_spacing_range}, thickness "
+                    f"{self.slice_thickness_range}); pass allow_slice_overlap to permit gaps < 0")
+        elif slice_thickness_range is not None or slice_spacing_range is not None:
+            raise ValueError("slice_thickness_range / slice_spacing_range need "
+                             "slice_spacing_mode='independent'")
+        # Any non-default option takes the explicit-slice-axis path.
+        self.explicit_slice_axis = (slice_spacing_mode != "tied"
+                                    or slice_sampling != "legacy_fft"
+                                    or slice_psf != "legacy_trapezoid")
 
         # 1. Resolution Sampler
         if randomise_res:
@@ -1343,6 +1554,9 @@ class HRLRDataGenerator:
             enable_obliqueness=enable_obliqueness,
             prob_obliqueness=prob_obliqueness,
             obliqueness_range=obliqueness_range,
+            slice_sampling=slice_sampling,
+            slice_psf=slice_psf,
+            source_psf_fwhm_mm=source_psf_fwhm_mm,
         )
 
         # Normalization helper
@@ -1355,6 +1569,30 @@ class HRLRDataGenerator:
         self.fov_min_keep = 0.40
         self.fov_max_keep = 0.70
         self.fov_force_both_sides = True
+
+    @staticmethod
+    def _check_range(values, name):
+        values = [float(v) for v in values]
+        if len(values) != 2 or not (0 < values[0] <= values[1]):
+            raise ValueError(f"{name} must be [min, max] in mm with 0 < min <= max, got {values}")
+        return values
+
+    def _sample_spacing_thickness(self, device):
+        """One (spacing, thickness) pair in mm for the independent mode.
+
+        Thickness is drawn from its range; spacing from its range, raised to at least the
+        thickness unless overlap is allowed. Equal endpoints give a fixed pair. Without
+        ``randomise_res`` the upper endpoints are used (as the tied mode does).
+        """
+        t_lo, t_hi = self.slice_thickness_range
+        s_lo, s_hi = self.slice_spacing_range
+        if not self.randomise_res:
+            return s_hi, t_hi
+        thickness = t_lo + torch.rand(1, device=device).item() * (t_hi - t_lo)
+        if not self.allow_slice_overlap:
+            s_lo = max(s_lo, thickness)
+        spacing = s_lo + torch.rand(1, device=device).item() * (s_hi - s_lo)
+        return spacing, thickness
 
     def _normalize_image(self, image: torch.Tensor) -> torch.Tensor:
         """Normalize image to [0, 1] range using percentile scaling."""
@@ -1510,6 +1748,21 @@ class HRLRDataGenerator:
 
         # Use min of min_res as the high resolution (isotropic in-plane)
         high_res_value = min_res.min().item()
+
+        if self.slice_spacing_mode == "independent":
+            # resolutions carry the slice spacing, thicknesses the slice-profile width
+            pairs = [self._sample_spacing_thickness(device) for _ in range(batch_size)]
+            resolutions, thicknesses = [], []
+            for stack_idx in range(3):
+                axis = STACK_SLICE_AXIS[stack_idx]
+                res = torch.full((batch_size, 3), high_res_value, device=device)
+                thick = res.clone()
+                for b, (spacing, thickness) in enumerate(pairs):
+                    res[b, axis] = spacing
+                    thick[b, axis] = thickness
+                resolutions.append(res)
+                thicknesses.append(thick)
+            return resolutions, thicknesses
 
         # Sample low resolution (through-plane) ONCE per patient
         low_res_samples = []
@@ -1688,6 +1941,7 @@ class HRLRDataGenerator:
                 fov_drop_decision=fov_drop_decisions[stack_idx],
                 fov_keep_fraction=fov_keep_fractions[stack_idx],
                 fov_force_both_sides=self.fov_force_both_sides,
+                slice_axis=STACK_SLICE_AXIS[stack_idx] if self.explicit_slice_axis else None,
             )
             if return_intermediate:
                 lr_images, true_lr_images, stack_fov_masks = result
@@ -1834,6 +2088,7 @@ class HRLRDataGenerator:
                     fov_drop_decision=fov_drop_decisions[stack_idx],
                     fov_keep_fraction=fov_keep_fractions[stack_idx],
                     fov_force_both_sides=self.fov_force_both_sides,
+                    slice_axis=STACK_SLICE_AXIS[stack_idx] if self.explicit_slice_axis else None,
                 )
                 lr_images, stack_fov_masks = result
                 fov_masks.append(stack_fov_masks)
